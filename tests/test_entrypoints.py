@@ -1,4 +1,4 @@
-"""Автоматическое подключение DaData в UI и CLI без внешней сети."""
+"""Раздельный запуск источников в UI и CLI без внешней сети."""
 
 import base64
 from contextlib import redirect_stderr, redirect_stdout
@@ -27,8 +27,7 @@ class Client:
 
 
 class EntryPointTests(unittest.TestCase):
-    # Ключ из любого поддержанного источника запускает каскад обычной кнопкой.
-    def test_ui_default_uses_payload_environment_or_saved_key(self):
+    def test_ui_explicit_dadata_uses_payload_environment_or_saved_key(self):
         for origin in ('payload', 'environment', 'saved'):
             with self.subTest(origin=origin), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -45,7 +44,7 @@ class EntryPointTests(unittest.TestCase):
                     app = Application(root / 'runs', root / 'registry', root / 'cache.json',
                                       licenses=root / 'licenses', client_factory=factory,
                                       token_store=Store() if origin == 'saved' else None)
-                    payload = {'files': [school_upload()]}
+                    payload = {'files': [school_upload()], 'mode': 'dadata'}
                     if origin == 'payload':
                         payload['token'] = 'private-test-key'
                     job_id = app.start(payload)
@@ -64,7 +63,6 @@ class EntryPointTests(unittest.TestCase):
                 journal = root / 'runs' / job_id / 'result' / 'processing_log.json'
                 self.assertNotIn('private-test-key', journal.read_text())
 
-    # CLI читает env и запрашивает ключ без отдельного флага режима.
     def test_cli_uses_environment_key_and_standalone_prompt(self):
         for prompted in (False, True):
             with self.subTest(prompted=prompted), tempfile.TemporaryDirectory() as tmp:
@@ -78,6 +76,8 @@ class EntryPointTests(unittest.TestCase):
                              '--cache', str(root / 'cache.json')]
                 if prompted:
                     arguments.append('--ask-token')
+                else:
+                    arguments.extend(['--source', 'dadata'])
                 with patch.dict(os.environ, {'DADATA_API_KEY': '' if prompted else 'private-test-key'}), patch(
                         'ou_processor.full_run.getpass.getpass', return_value='private-test-key'), patch(
                         'ou_processor.full_run.DaDataClient', side_effect=lambda token: client if token == client.token else None), redirect_stdout(stdout), redirect_stderr(stderr):
@@ -97,7 +97,6 @@ class EntryPointTests(unittest.TestCase):
                     'ou_processor.full_run.DaDataClient', side_effect=AssertionError('Ключ не настроен')), redirect_stdout(StringIO()), redirect_stderr(stderr):
                 code = main([str(source), '--output', str(root / 'result'),
                              '--registry', str(root / 'registry'), '--licenses', str(root / 'licenses')])
-            self.assertEqual(code, 0)
-            self.assertIn('ключ', stderr.getvalue().lower())
-            self.assertIn('DaData', stderr.getvalue())
-            self.assertIn('локальн', stderr.getvalue().lower())
+            self.assertEqual(code, 2)
+            self.assertIn('Локальный реестр недоступен', stderr.getvalue())
+            self.assertTrue((root / 'result' / 'schools.xlsx').is_file())

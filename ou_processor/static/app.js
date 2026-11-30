@@ -3,21 +3,19 @@ const $ = id => document.getElementById(id);
 let files = [], config = null, busy = false, currentJob = null, timer = null, registryTimer = null, licensesTimer = null;
 const sheets = new Map();
 let manualPending = 0;
+let schoolIdentity = false;
 function showError(message) { $('error').textContent = message; $('error').hidden = !message; }
 function setBusy(value) { busy = value; $('controls').disabled = value; updateButton(); }
 function updateButton() {
   $('start').disabled = busy || !files.length || !config;
   $('check-dadata').disabled = busy || !files.length || !config;
+  $('pending-dadata').disabled = busy;
   $('manual-file').disabled = busy || !currentJob || !manualPending;
-  $('start').firstChild.textContent = !files.length ? 'Сначала загрузите Excel ' : 'Обработать по ТЗ ';
 }
 function updateConnection() {
   $('connection').textContent = $('token').value.trim() ? 'Ключ для каскада введён'
     : config?.token_saved ? 'Ключ сохранён в системе'
     : config?.token_configured ? 'Ключ для каскада задан на сервере' : 'Без ключа: только локальные источники';
-  $('cascade-note').textContent = $('token').value.trim() || config?.token_configured
-    ? 'DaData автоматически уточнит реквизиты по ИНН или предложит кандидатов для ручной проверки. ФИО и номера дел остаются на компьютере.'
-    : 'Без ключа DaData проверка ограничена локальными источниками. Неразрешённые случаи попадут на ручную проверку.';
 }
 $('token').addEventListener('input', updateConnection);
 async function addFiles(incoming) {
@@ -89,8 +87,8 @@ function encodeFile(file) {
 $('form').onsubmit = async e => {
   e.preventDefault();
   if (busy || !files.length || !config) return;
-  const checking = e.submitter?.id === 'check-dadata';
-  if (checking && !config.token_configured && !$('token').value.trim()) {
+  const mode = e.submitter?.id === 'check-dadata' ? 'dadata' : 'registry';
+  if (mode === 'dadata' && !config.token_configured && !$('token').value.trim()) {
     $('settings').open = true; $('token').focus(); return showError('Введите API-ключ DaData в настройках подключения.');
   }
   showError(''); setBusy(true); currentJob = null; $('cancel').hidden = true;
@@ -99,11 +97,17 @@ $('form').onsubmit = async e => {
   try {
     const encoded = await Promise.all(files.map(encodeFile));
     const selected = files.map(file => sheets.get(file)?.selected || '');
-    const payload = {files:encoded, sheets:selected, mode:checking ? 'dadata_check' : 'cascade',
-      token:$('token').value, save_token:$('save-token').checked};
+    const payload = {files:encoded, sheets:selected, mode};
+    if (mode === 'dadata') {
+      payload.token = $('token').value;
+      payload.save_token = $('save-token').checked;
+    }
     const job = await request('/api/jobs', {method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':config.csrf}, body:JSON.stringify(payload)});
-    if ($('token').value.trim()) { config.token_configured = true; config.token_saved ||= $('save-token').checked; }
-    $('token').value = ''; updateConnection(); updateTokenNote(); currentJob = job.id; sessionStorage.setItem('schools-job', currentJob); poll();
+    if (mode === 'dadata' && payload.token.trim()) {
+      config.token_configured = true; config.token_saved ||= payload.save_token;
+      $('token').value = '';
+    }
+    updateConnection(); updateTokenNote(); currentJob = job.id; sessionStorage.setItem('schools-job', currentJob); poll();
   } catch (error) { showError(error.message); $('progress-card').hidden = true; $('cancel').hidden = true; setBusy(false); }
 };
 async function cancelJob() {
@@ -202,7 +206,7 @@ async function saveDecision(groupId, inn, comment, button, card) {
   try {
     const result = await request('/api/jobs/' + currentJob + '/decisions', {
       method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':config.csrf},
-      body:JSON.stringify({group_id:groupId, inn, comment})
+      body:JSON.stringify({group_id:groupId, [schoolIdentity ? 'school_id' : 'inn']:inn, comment})
     });
     renderResult(result.job);
   } catch (error) { showError(error.message); button.disabled = false; }
@@ -219,31 +223,32 @@ function renderManualReview(items, selectionItems=[]) {
   selectionItems.forEach(item => {
     const card=document.createElement('article'); card.className='review-card';
     const heading=document.createElement('h4'); heading.textContent=item.name || 'Без названия'; card.append(heading);
-    const explanation=document.createElement('p'); explanation.textContent='Проверка исходных данных: '+(item.reason || 'Недостаточно данных')+'. Вид образования: '+(item.education || 'не определён')+'. Уточните вид образования в исходном Excel и повторите обработку. Выбор ИНН недоступен до отбора записи.'; card.append(explanation);
+    const explanation=document.createElement('p'); explanation.textContent='Проверка исходных данных: '+(item.reason || 'Недостаточно данных')+'. Вид образования: '+(item.education || 'не определён')+'. Уточните вид образования в исходном Excel и повторите обработку.'; card.append(explanation);
     list.append(card);
   });
   pending.forEach(item => {
     const card = document.createElement('article'); card.className = 'review-card';
+    card.id = 'review-' + item.group_id;
     const title = document.createElement('h4'); title.textContent = item.source_name || 'Учреждение без названия'; card.append(title);
     const meta = document.createElement('p'); meta.className = 'muted'; meta.textContent = [item.region,item.city].filter(Boolean).join(' · '); card.append(meta);
     const reason = document.createElement('p'); reason.textContent = 'Причина проверки: ' + (item.reason || 'Требуется ручное решение'); card.append(reason);
     const select = document.createElement('select'); select.setAttribute('aria-label','Кандидат для подтверждения');
     const placeholder = document.createElement('option'); placeholder.value=''; placeholder.textContent='Выберите кандидата'; select.append(placeholder);
     (item.options || []).slice(0,3).forEach(c => {
-      const option = document.createElement('option'); option.value=String(c.candidate_inn || '');
-      option.textContent = `${c.candidate_name || 'Без названия'} — ИНН ${c.candidate_inn || 'нет'} — ${c.address || 'адрес не указан'} — балл ${c.score ?? 'н/д'} — источник ${c.source || 'не указан'} — ${(c.reasons || []).join(', ') || 'требует подтверждения'}`;
+      const option = document.createElement('option'); option.value=String(c.school_id || c.candidate_inn || '');
+      option.textContent = `${c.candidate_name || 'Без названия'} — ${c.address || 'адрес не указан'} — балл ${c.score ?? 'н/д'} — ${c.source || 'источник не указан'} — ${(c.reasons || []).join(', ') || 'требует подтверждения'}`;
       select.append(option);
     });
     card.append(select);
     if (!(item.options || []).length) {
       const note=document.createElement('p'); note.className='muted';
-      note.textContent='Кандидатов пока нет: локальный реестр недоступен или поиск не дал результатов. Дождитесь загрузки реестра и повторите обработку либо нажмите «Проверить в DaData». Без подтверждённого кандидата ИНН выбрать нельзя.';
+      note.textContent='Нет кандидатов для подтверждения. Уточните исходные данные или проверьте группу через другой источник.';
       card.append(note); select.disabled=true;
     }
     const dadata = document.createElement('button'); dadata.type='button'; dadata.className='secondary'; dadata.textContent='Проверить в DaData';
     dadata.onclick = async () => {
-      const token = prompt('Введите API-ключ DaData. Запрос отправит название и географию учреждения, но не ФИО и номера личных дел.');
-      if (!token) return;
+      const token = $('token').value.trim();
+      if (!token && !config.token_configured) { $('settings').open = true; $('token').focus(); return showError('Введите ключ DaData в настройках.'); }
       dadata.disabled = true;
       try {
         const result = await request('/api/jobs/' + currentJob + '/dadata', {method:'POST',
@@ -252,11 +257,20 @@ function renderManualReview(items, selectionItems=[]) {
         renderResult(result.job);
       } catch (error) { showError(error.message); dadata.disabled = false; }
     };
-    card.append(dadata);
+    const lookups = document.createElement('div');
+    lookups.className = 'review-lookups';
+    const rusprofile = document.createElement('a');
+    rusprofile.className = 'secondary';
+    rusprofile.href = 'https://www.rusprofile.ru/';
+    rusprofile.target = '_blank';
+    rusprofile.rel = 'noopener noreferrer';
+    rusprofile.textContent = 'Открыть Руспрофиль ↗';
+    lookups.append(dadata, rusprofile);
+    card.append(lookups);
     const comment = document.createElement('textarea'); comment.maxLength=1000; comment.placeholder='Комментарий (необязательно)'; comment.setAttribute('aria-label','Комментарий к решению'); card.append(comment);
-    const save = document.createElement('button'); save.type='button'; save.className='secondary'; save.textContent='Подтвердить ИНН';
+    const save = document.createElement('button'); save.type='button'; save.className='primary'; save.textContent='Подтвердить учреждение';
     const status = document.createElement('p'); status.className='decision-status muted';
-    save.onclick = () => { if (!select.value) return showError('Выберите ИНН из списка кандидатов.'); saveDecision(item.group_id, select.value, comment.value, save, card); };
+    save.onclick = () => { if (!select.value) return showError('Выберите учреждение из списка кандидатов.'); saveDecision(item.group_id, select.value, comment.value, save, card); };
     if (!(item.options || []).length) save.disabled=true;
     card.append(save,status); list.append(card);
   });
@@ -266,7 +280,10 @@ function renderForms(rows) {
   form.hidden = !rows.length;
   schools.replaceChildren();
   if (!rows.length) return;
-  for (const row of rows) schools.add(new Option(row.official_name + ' · ' + row.inn, row.inn));
+  for (const row of rows) {
+    const code = row.school_id || row.inn;
+    schools.add(new Option(row.official_name + ' · ' + code, code));
+  }
   schools.onchange = () => {
     const row = rows[schools.selectedIndex];
     $('form-official').value = row.official_name;
@@ -281,19 +298,34 @@ function renderForms(rows) {
     try {
       const response = await request('/api/jobs/' + currentJob + '/confirm-form', {
         method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':config.csrf},
-        body:JSON.stringify({inn:schools.value, official_name:$('form-official').value,
+        body:JSON.stringify({[schoolIdentity ? 'school_id' : 'inn']:schools.value, official_name:$('form-official').value,
                              genitive_name:$('form-genitive').value})
       });
       renderResult(response.job);
-      $('manual-status').textContent = 'Формы названия сохранены. Отчёт и копии Excel обновлены.';
+      $('manual-status').textContent = 'Формы названия сохранены. Итоговый отчёт обновлён.';
     } catch (error) { showError(error.message); }
     finally { button.disabled = false; }
   };
 }
 function renderResult(job) {
+  schoolIdentity = job.identity === 'school';
   renderForms(job.form_review || []);
   renderManualReview(job.review || [], job.selection_review || []);
   $('result').hidden = false; $('download').href = job.download;
+  const incomplete = $('incomplete-letters');
+  incomplete.replaceChildren();
+  for (const letter of job.incomplete_letters || []) {
+    const row = document.createElement('p');
+    row.className = 'notice';
+    row.textContent = `${letter.name}. Возможно, список поступивших неполный. `;
+    for (const [index, id] of letter.groups.entries()) {
+      const link = document.createElement('a');
+      link.href = '#review-' + id;
+      link.textContent = `Группа ${index + 1}`;
+      row.append(link, ' ');
+    }
+    incomplete.append(row);
+  }
   $('filled-downloads').replaceChildren();
   for (const source of job.filled_sources || []) {
     const link = document.createElement('a');
@@ -306,6 +338,7 @@ function renderResult(job) {
   $('manual-review').hidden = !job.manual_template;
   $('manual-template').href = job.manual_template;
   manualPending = job.manual_pending || 0;
+  $('review-actions').hidden = !schoolIdentity || !manualPending;
   $('manual-status').textContent = manualPending
     ? `Групп для ручного решения: ${manualPending}. В шаблоне указаны до трёх кандидатов и причины проверки.`
     : 'Неподтверждённых групп сопоставления нет. Поля писем и причины отбора проверяйте в итоговом Excel.';
@@ -343,11 +376,28 @@ $('manual-file').onchange = async e => {
       body:JSON.stringify({data:encoded.data})
     });
     renderResult(response.job);
-    $('manual-status').textContent = `Применено решений: ${response.imported}. Статус — ПРОВЕРЕНО. Отчёт, журнал и копии исходных книг обновлены.`;
+    $('manual-status').textContent = `Применено решений: ${response.imported}. Итоговый отчёт и журнал обновлены.`;
   } catch (error) {
     showError(error.message); $('manual-status').textContent = 'Импорт не завершён. Проверьте сообщение об ошибке.';
   } finally { e.target.value = ''; setBusy(false); }
 };
+async function checkPending() {
+  const token = $('token').value.trim();
+  if (!token && !config.token_configured) {
+    $('settings').open = true; $('token').focus(); return showError('Введите ключ DaData в настройках.');
+  }
+  showError(''); setBusy(true); $('manual-status').textContent = 'Проверяем оставшиеся группы…';
+  try {
+    const result = await request('/api/jobs/' + currentJob + '/check-pending', {
+      method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':config.csrf},
+      body:JSON.stringify({source:'dadata', token})
+    });
+    renderResult(result.job);
+  } catch (error) {
+    showError(error.message); $('manual-status').textContent = 'Проверка остатка не завершена.';
+  } finally { setBusy(false); }
+}
+$('pending-dadata').onclick = checkPending;
 async function init() {
   try {
     config = await request('/api/config');

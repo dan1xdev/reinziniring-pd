@@ -77,9 +77,11 @@ def _check_damaged_cell(cell, value):
     return flags
 
 
-def dedupe_personal_files(records, sources, config=None):
+def dedupe_personal_files(records, sources, config=None, *, by_name=False):
     # Координаты строки не влияют на повтор, но все данные для отбора и поиска — влияют.
     fields = (set(column_aliases(config)) - {"case_id", "original_row"}) | {"formula_fields", "input_flags", "damaged_fields"}
+    if by_name:
+        fields.discard("inn_raw")
     by_number = {}
     unique_records = []
     sources_by_id = {source["source_id"]: source for source in sources}
@@ -133,7 +135,7 @@ def list_sheets(path):
         workbook.close()
 
 
-def read_records(paths, should_cancel=None, sheet_name=None, sheet_names=None, config=None):
+def read_records(paths, should_cancel=None, sheet_name=None, sheet_names=None, config=None, *, by_name=False):
     records, sources = [], []
     seen_paths = set()
     sheets_by_path = {Path(path).expanduser().resolve(): name for path, name in (sheet_names or {}).items()}
@@ -180,7 +182,7 @@ def read_records(paths, should_cancel=None, sheet_name=None, sheet_names=None, c
                         continue
 
                 found, info = read_sheet(
-                    sheet, path.name, source_id, should_cancel, source_path=str(path), config=config,
+                    sheet, path.name, source_id, should_cancel, source_path=str(path), config=config, by_name=by_name,
                 )
                 if not found:
                     skipped.append(sheet.title)
@@ -206,18 +208,20 @@ def read_records(paths, should_cancel=None, sheet_name=None, sheet_names=None, c
                         "rows": count, "selected_sheet": selected_sheet or "Автоматически",
                         "skipped_sheets": skipped, "duplicates_removed": 0})
 
-    records = dedupe_personal_files(records, sources, config=config)
+    records = dedupe_personal_files(records, sources, config=config, by_name=by_name)
 
     return records, sources
 
 
-def read_sheet(sheet, filename, source_id, should_cancel=None, source_path="", config=None):
+def read_sheet(sheet, filename, source_id, should_cancel=None, source_path="", config=None, *, by_name=False):
     mapping = None
     records = []
     seen = {}
     header_found = False
     header_row_number = None
     aliases_by_field = column_aliases(config)
+    if by_name:
+        aliases_by_field.pop("inn_raw", None)
     
     for row_number, cells in enumerate(sheet.iter_rows(), 1):
         if should_cancel and row_number % 100 == 1:

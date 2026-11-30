@@ -17,10 +17,10 @@ from openpyxl import Workbook, load_workbook
 
 from ou_processor.full_run import aggregate, main, save
 from ou_processor.input import read_records
-from ou_processor.manual_review import (ManualReviewError, apply_import, confirmed_for, load_store,
-                                        save_store, template_bytes)
+from ou_processor.manual_review import (ManualReviewError, apply_choice, apply_import, confirmed_for, load_store,
+                                        review_rows, save_store, template_bytes)
 from ou_processor.pipeline import process
-from ou_processor.resolution import resolve
+from ou_processor.resolution import resolve, resolve_source
 from ou_processor.web import Application, Handler, UserError
 
 
@@ -236,8 +236,14 @@ class ManualReviewTests(unittest.TestCase):
     def test_cli_normal_run_uses_shared_store_before_search(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            result = make_result(root)
-            _, entries = apply_import(result, decisions(result), {})
+            make_result(root)
+            records, sources = read_records([root / 'source.xlsx'], by_name=True)
+            result = process(records, CONFIG, by_name=True)
+            result['sources'] = sources
+            index = AmbiguousRegistry()
+            resolve_source(result, 'dadata', lambda record, _: index.search(record), CONFIG)
+            row = review_rows(result)[0]
+            _, entries = apply_choice(result, {}, row['group_id'], row['options'][0]['school_id'], '')
             save_store(root / 'store.json', entries)
             class NoSearch:
                 metadata = {}

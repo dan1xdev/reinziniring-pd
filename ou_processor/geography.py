@@ -5,6 +5,23 @@ import re
 from .normalization import normalize, text
 
 
+_LOCALITY = re.compile(
+    r"^(?:г\.|г\s+|город\s+|пос(?:[её]лок|\.)\s*|пгт\.?\s+|село\s+|с\.\s*|деревня\s+|д\.\s*|станица\s+|ст-ца\s+)"
+    r"\s*([а-яё][а-яё\- ]*?)\s*$", re.IGNORECASE
+)
+
+
+def address_localities(value):
+    """Населённые пункты из явно размеченных частей адреса."""
+    found = set()
+    for part in re.split(r"[,;\n]", text(value)):
+        part = re.sub(r"^\s*\d{6}\s+", "", part).strip()
+        match = _LOCALITY.fullmatch(part)
+        if match:
+            found.add(normalize(match[1]))
+    return found
+
+
 def matches(value, entries):
     value = " " + normalize(value) + " "
     return {name for name, aliases in entries.items()
@@ -27,13 +44,18 @@ def extract_geography(record, config):
         raw = record.get(field, "")
         if not raw:
             continue
+        locality = address_localities(raw) if field in {"location_raw", "school_address_raw"} else set()
         for region in sorted(matches(raw, regions)):
             region_evidence.append({"value": region, "source": source})
+        for value in sorted(locality):
+            known = matches(value, {city: details.get("explicit_aliases", []) for city, details in cities.items()})
+            resolved = next(iter(known)) if len(known) == 1 else value
+            city_evidence.append({"value": resolved, "source": source})
         for city, details in cities.items():
             # В названии и адресе ищем явный город, а не случайное прилагательное
             aliases = details.get("explicit_aliases", [])
             all_aliases = [city, *aliases] if field != "name" else aliases
-            if matches(raw, {city: all_aliases}) and (
+            if matches(", ".join(sorted(locality)) if locality else raw, {city: all_aliases}) and (
                 field != "name" or any(re.search(pattern, normalize(raw))
                                        for pattern in details.get("name_patterns", []))
             ):
