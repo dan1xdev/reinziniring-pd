@@ -14,6 +14,7 @@ from openpyxl import Workbook, load_workbook
 from .export import add_table
 from .letters import valid_inn
 from .normalization import normalize
+from .school_identity import candidate_key, INCOMPATIBLE_REASONS
 
 
 DEFAULT_STORE = Path(__file__).resolve().parents[2] / 'manual_decisions.json'
@@ -23,6 +24,11 @@ COLUMNS = [
     ('city', 'Город'), ('inn', 'ИНН (выбор оператора)'), ('comment', 'Комментарий'),
     ('candidates', 'Кандидаты (ИНН | название | адрес | балл | источник)'),
     ('reason', 'Причина проверки'), ('result_id', 'Идентификатор результата'),
+]
+SCHOOL_COLUMNS = [
+    (key, 'Код кандидата (выбор оператора)' if key == 'inn' else
+     'Кандидаты (код | название | адрес | балл | источник)' if key == 'candidates' else label)
+    for key, label in COLUMNS
 ]
 
 
@@ -34,11 +40,12 @@ def _hash(value):
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def manual_key(record):
+def manual_key(record, by_name=False):
     # Год, вид образования и риски не позволяют переносить решение на другой контекст.
-    return _hash([normalize(record.get(key, '')) for key in
-                  ('name', 'region', 'city', 'education_kind', 'year', 'inn_raw',
-                   'school_address_raw', 'postal_code_raw')] + [sorted(record.get('flags', []))])
+    keys = ('name', 'region', 'city', 'education_kind', 'year', 'inn_raw',
+            'school_address_raw', 'postal_code_raw')
+    fields = [normalize(record.get(key, '')) for key in keys if not by_name or key != 'inn_raw']
+    return _hash(fields + [sorted(record.get('flags', []))] + (['school'] if by_name else []))
 
 
 def result_id(result):
@@ -67,10 +74,13 @@ def load_result(path):
         raise ManualReviewError('Не удалось прочитать result.json указанного запуска. Выберите исходный файл результата, созданный программой.') from None
 
 
-def _valid_candidate(candidate, inn):
-    return (isinstance(candidate, dict) and isinstance(inn, str) and valid_inn(inn)
-            and set(inn) != {'0'} and candidate.get('candidate_inn') == inn
+def _valid_candidate(candidate, code, by_name=False, *, require_compatible=True):
+    return (isinstance(candidate, dict) and isinstance(code, str)
+            and (bool(candidate.get('school_id')) if by_name else valid_inn(code) and set(code) != {'0'})
+            and candidate_key(candidate, by_name) == code
             and bool(candidate.get('candidate_name'))
+            and (not by_name or not require_compatible
+                 or not INCOMPATIBLE_REASONS.intersection(candidate.get('reasons', [])))
             and candidate.get('legal_status') in {'ACTIVE', 'Действующее'})
 
 
@@ -85,7 +95,8 @@ def load_store(path):
             raise ValueError()
         for key, item in entries.items():
             if (not isinstance(key, str) or not isinstance(item, dict)
-                    or not _valid_candidate(item.get('candidate'), item.get('inn'))
+                    or not _valid_candidate(item.get('candidate'), item.get('school_id', item.get('inn')),
+                                            'school_id' in item, require_compatible=False)
                     or not isinstance(item.get('comment'), str) or not isinstance(item.get('reviewed_at'), str)):
                 raise ValueError()
         return entries
@@ -104,7 +115,7 @@ def save_store(path, entries):
         temporary.unlink(missing_ok=True)
 
 
-def confirmed_for(records, entries):
+def confirmed_for(records, entries, by_name=False):
     if not entries:
         return None
     if any(not r.get('region') or not r.get('city') or any(
@@ -112,18 +123,20 @@ def confirmed_for(records, entries):
             for flag in r.get('flags', [])) for r in records):
         # В изолированных строках одинаковый текст не доказывает тождество учреждений.
         return None
-    decisions = [entries.get(manual_key(record)) for record in records]
+    decisions = [entries.get(manual_key(record, by_name)) for record in records]
     if not decisions or not all(decisions):
         return None
     first = decisions[0]
-    if not _valid_candidate(first.get('candidate'), first.get('inn')):
+    field = 'school_id' if by_name else 'inn'
+    if not _valid_candidate(first.get('candidate'), first.get(field), by_name):
         return None
-    if any(d['inn'] != first['inn'] or d['candidate'] != first['candidate'] for d in decisions):
+    if any(d.get(field) != first[field] or d['candidate'] != first['candidate'] for d in decisions):
         return None
     return deepcopy(first)
 
 
 def review_rows(result):
+    by_name = result.get('identity') == 'school'
     records = {r['record_id']: r for r in result['records']}
     candidates = defaultdict(list)
     for candidate in result['resolution'].get('candidates', []) + result.get('dadata_candidates', []):
@@ -138,15 +151,17 @@ def review_rows(result):
                          key=lambda c: (bool(c.get('eligible')), c.get('score', 0)), reverse=True)
         distinct = {}
         for option in options:
-            if option.get('candidate_inn'):
-                distinct.setdefault(option['candidate_inn'], option)
+            code = candidate_key(option, by_name)
+            if code and (not by_name or _valid_candidate(option, code, True)):
+                distinct.setdefault(code, option)
         top = list(distinct.values())[:3]
         reasons = sorted({reason for c in top for reason in c.get('reasons', [])})
+        empty_reason = 'Нет кандидатов для подтверждения' if by_name else 'Кандидаты не найдены'
         rows.append({'group_id': group['group_id'], 'source_name': member.get('name', ''),
                      'region': member.get('region', ''), 'city': member.get('city', ''),
                      'status': group['status'], 'options': top,
-                     'reason': '\n'.join(reasons) or ('Нужен выбор оператора' if top else 'Кандидаты не найдены'),
-                     'candidates': '\n'.join(f"{c['candidate_inn']} | {c['candidate_name']} | {c.get('address', '')} | {c.get('score', '')} | {c.get('source', '')}" for c in top),
+                     'reason': '\n'.join(reasons) or ('Нужен выбор оператора' if top else empty_reason),
+                     'candidates': '\n'.join(f"{candidate_key(c, by_name)} | {c['candidate_name']} | {c.get('address', '')} | {c.get('score', '')} | {c.get('source', '')}" for c in top),
                      'result_id': identity})
     return rows
 
@@ -154,13 +169,13 @@ def review_rows(result):
 def template_bytes(result):
     book = Workbook()
     book.remove(book.active)
-    add_table(book, 'Решения', review_rows(result), COLUMNS)
+    add_table(book, 'Решения', review_rows(result), SCHOOL_COLUMNS if result.get('identity') == 'school' else COLUMNS)
     stream = io.BytesIO()
     book.save(stream)
     return stream.getvalue()
 
 
-def _read_rows(content):
+def _read_rows(content, columns=COLUMNS):
     if not content or len(content) > MAX_DECISION_BYTES:
         raise ManualReviewError('Файл решений должен быть .xlsx размером до 6 МБ.')
     try:
@@ -170,10 +185,10 @@ def _read_rows(content):
         book = load_workbook(io.BytesIO(content), read_only=True, data_only=False)
         try:
             sheet = book['Решения']
-            if sheet.max_row > 5001 or sheet.max_column != len(COLUMNS):
+            if sheet.max_row > 5001 or sheet.max_column != len(columns):
                 raise ManualReviewError('Нужен неизменённый шаблон решений, не более 5 000 строк.')
-            rows = list(sheet.iter_rows(max_col=len(COLUMNS)))
-            if not rows or [c.value for c in rows[0]] != [label for _, label in COLUMNS]:
+            rows = list(sheet.iter_rows(max_col=len(columns)))
+            if not rows or [c.value for c in rows[0]] != [label for _, label in columns]:
                 raise ManualReviewError('Заголовки файла решений изменены. Скачайте новый шаблон.')
             return [[(c.value, c.data_type) for c in row] for row in rows[1:]]
         finally:
@@ -188,7 +203,8 @@ def apply_import(result, content, entries):
     """Сначала проверить весь файл, затем вернуть новые данные без изменения аргументов."""
     available = {row['group_id']: row for row in review_rows(result)}
     staged, seen = [], set()
-    for number, cells in enumerate(_read_rows(content), 2):
+    by_name = result.get('identity') == 'school'
+    for number, cells in enumerate(_read_rows(content, SCHOOL_COLUMNS if by_name else COLUMNS), 2):
         row = [cell[0] for cell in cells]
         if row[4] is None or not str(row[4]).strip():
             continue
@@ -203,9 +219,10 @@ def apply_import(result, content, entries):
                 for i, key in ((1, 'source_name'), (2, 'region'), (3, 'city'), (6, 'candidates'), (7, 'reason')))):
             raise ManualReviewError(f'Строка {number}: файл относится к другому запуску или изменены исходные данные.')
         inn = str(row[4]).strip()
-        options = [c for c in current['options'] if c.get('candidate_inn') == inn]
-        if not options or not _valid_candidate(options[0], inn):
-            raise ManualReviewError(f'Строка {number}: нужен корректный ИНН действующего кандидата из списка этой группы.')
+        options = [c for c in current['options'] if candidate_key(c, by_name) == inn]
+        if not options or not _valid_candidate(options[0], inn, by_name):
+            label = 'код' if by_name else 'ИНН'
+            raise ManualReviewError(f'Строка {number}: нужен {label} действующего кандидата из списка этой группы.')
         comment = str(row[5] or '').strip()
         if len(comment) > 1000:
             raise ManualReviewError(f'Строка {number}: комментарий длиннее 1 000 символов.')
@@ -217,7 +234,8 @@ def apply_import(result, content, entries):
 
 def apply_choice(result, entries, group_id, inn, comment):
     row = next((row for row in review_rows(result) if row['group_id'] == group_id), None)
-    candidate = next((c for c in row['options'] if _valid_candidate(c, inn)), None) if row else None
+    by_name = result.get('identity') == 'school'
+    candidate = next((c for c in row['options'] if _valid_candidate(c, inn, by_name)), None) if row else None
     if not candidate:
         raise ManualReviewError('Выберите действующего кандидата из списка этой группы.')
     if not isinstance(comment, str) or len(comment) > 1000:
@@ -230,14 +248,15 @@ def apply_choices(result, entries, staged):
     groups = {g['group_id']: g for g in updated['resolution']['groups']}
     records = {r['record_id']: r for r in updated['records']}
     now = datetime.now(timezone.utc).isoformat()
+    by_name = result.get('identity') == 'school'
     for group_id, candidate, comment in staged:
         group = groups[group_id]
-        decision = {'inn': candidate['candidate_inn'], 'candidate': deepcopy(candidate),
+        decision = {('school_id' if by_name else 'inn'): candidate_key(candidate, by_name), 'candidate': deepcopy(candidate),
                     'comment': comment, 'reviewed_at': now}
         # Группа нового запуска может иметь другой ID: храним только данные организации.
         decision['candidate'].pop('group_id', None)
         for rid in group['record_ids']:
-            saved[manual_key(records[rid])] = deepcopy(decision)
+            saved[manual_key(records[rid], by_name)] = deepcopy(decision)
         group.update(selected=deepcopy(candidate), status='ПРОВЕРЕНО', decision_reason='ПРОВЕРЕНО',
                      review_candidate=None, manual_decision=True,
                      manual_comment=comment, manual_reviewed_at=now)

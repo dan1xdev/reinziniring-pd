@@ -44,7 +44,7 @@ DEFAULT_CONFIG = Path(__file__).resolve().parents[1] / "config.json"
 MAX_ARCHIVE_BYTES = 2 * 1024 ** 3
 SNAPSHOT_PATTERN = r"snapshot-\d{8}-[0-9a-f]{16}"
 DATA_FILE = "source.data"
-INDEX_SCHEMA_VERSION = 2
+INDEX_SCHEMA_VERSION = 3
 
 # Названия полей различаются между версиями выгрузки, поэтому поля
 # распознаются по известным вариантам имени тега XML или заголовка колонки.
@@ -55,7 +55,7 @@ FIELD_SYNONYMS = {
     "ogrn": ("ogrn", "огрн", "eduorgogrn"),
     "kpp": ("kpp", "кпп", "eduorgkpp"),
     "license_number": ("licenseregnumber", "licensenumber", "регномер", "номерлицензии",
-                       "реестровыйномер", "regnumber", "regnum"),
+                       "регистрационныйномерлицензии", "реестровыйномер", "regnumber", "regnum"),
     "status": ("statusname", "статуслицензии", "статус", "status"),
     "date_start": ("datelicdoc", "datestart", "датаначала", "dateresolution", "датарешения", "date", "дата"),
     "region": ("regionname", "субъектрф", "регион", "region"),
@@ -286,13 +286,13 @@ def build_index(source_path, database_path, format_hint=""):
             license_number TEXT, date_start TEXT, status TEXT, region TEXT,
             address TEXT, search_name TEXT, education_levels TEXT)""")
         for fields in records_from_export(source_path, format_hint):
-            if any(not fields.get(key) for key in ("full_name", "inn", "license_number")):
+            if any(not fields.get(key) for key in ("full_name", "license_number")):
                 rejected += 1
                 continue
             full_name = fields["full_name"]
             address = fields.get("address", "")
             connection.execute("INSERT INTO licenses VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (fields["inn"], fields.get("ogrn", ""), fields.get("kpp", ""),
+                (fields.get("inn", ""), fields.get("ogrn", ""), fields.get("kpp", ""),
                  full_name, fields.get("short_name", ""), fields["license_number"],
                  normalized_license_date(fields.get("date_start", "")), fields.get("status", ""),
                  fields.get("region") or match_region(address), address,
@@ -303,7 +303,7 @@ def build_index(source_path, database_path, format_hint=""):
                 connection.commit()
                 print(f"Прочитано {records} записей", file=sys.stderr, flush=True)
         if not records:
-            raise ValueError("В выгрузке нет лицензий с обязательными полями: название, ИНН, номер лицензии")
+            raise ValueError("В выгрузке нет лицензий с обязательными полями: название учреждения и номер лицензии")
         connection.execute("CREATE INDEX inn_idx ON licenses(inn)")
         connection.execute(f"PRAGMA user_version = {INDEX_SCHEMA_VERSION}")
         connection.commit()

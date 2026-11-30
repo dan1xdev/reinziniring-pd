@@ -130,7 +130,7 @@ def education_kind(record, config):
     return "НЕИЗВЕСТНО", "нет распознанных данных", False
 
 
-def process(records, config):
+def process(records, config, *, by_name=False):
     for record in records:
         name = record.get("name", "")
         record["personal_file_number"] = text(record.get("personal_file_number"))
@@ -146,7 +146,9 @@ def process(records, config):
             flags.append("УСТАРЕВШЕЕ_НАИМЕНОВАНИЕ")
         
         # --- ОПРЕДЕЛЕНИЕ СТРАНЫ ---
-        country_label, country_flags = classify_country(record)
+        country_label, country_flags = classify_country(
+            {**record, "inn_raw": ""} if by_name else record
+        )
         record["country"] = country_label
         flags.extend(country_flags)
         if country_label == FOREIGN:
@@ -220,7 +222,15 @@ def process(records, config):
                                                if r["selection"] == "ОТОБРАНО" and r["personal_file_number"]}),
         "flags": dict(Counter(flag for r in records for flag in r["flags"]))
     }
-    return {"summary": summary, "records": records, "groups": groups, "possible_matches": pairs}
+    result = {"summary": summary, "records": records, "groups": groups, "possible_matches": pairs}
+    if by_name:
+        result["identity"] = "school"
+        for record in records:
+            record.pop("confirmed_inn", None)
+            record.pop("inn_raw", None)
+        for group in groups:
+            group.pop("confirmed_inn", None)
+    return result
 
 
 def add_region_hypotheses(records):
@@ -288,7 +298,7 @@ def possible_matches(groups, records, config):
                 same_school_number = (a["institution_type"] == "ШКОЛА" and a["numbers"]
                                       and a["city"] and a["city"] == b["city"])
                 if ka and kb and (score >= config["possible_match_threshold"] or same_school_number):
-                    reason = "Поисковые варианты похожи; требуется подтверждение ИНН"
+                    reason = "Поисковые варианты похожи; нужно проверить, что это одно учреждение"
                     if score < config["possible_match_threshold"]:
                         reason = "Совпали номер, тип и город; названия различаются, требуется проверка"
                     pairs.append({"left_group": left["group_id"], "right_group": right["group_id"],
