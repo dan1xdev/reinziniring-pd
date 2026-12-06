@@ -24,12 +24,13 @@ from .input import list_sheets, read_records
 from .manual_review import (MAX_DECISION_BYTES, apply_choice, apply_import, load_result,
                             load_store, review_rows, save_store, template_bytes)
 from .letters import valid_inn
-from .resolution import assess, convert
+from .resolution import assess, choose, convert, update_pending_group
 from .license_registry import auto_update as license_auto_update
 from .license_registry import current_snapshot as current_license_snapshot
 from .pipeline import process
 from .registry import current_snapshot
 from .registry_worker import RegistryWorker
+from .school_identity import candidate_key
 from .workflow import search
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -154,9 +155,12 @@ class Application:
         if not isinstance(payload, dict):
             raise UserError('Некорректные параметры загрузки.')
         supplied = unpack_uploads(payload.get('files'), deduplicate=False)
-        mode = payload.get('mode', 'cascade')
-        if not isinstance(mode, str) or mode not in {'cascade', 'registry', 'dadata_check'}:
-            raise UserError('Выберите обработку по ТЗ или обработку с обязательным ключом DaData.')
+        raw_mode = payload.get('mode', 'registry')
+        if not isinstance(raw_mode, str):
+            raise UserError('Выберите источник проверки.')
+        mode = {'cascade': 'registry', 'dadata_check': 'dadata'}.get(raw_mode, raw_mode)
+        if mode not in {'registry', 'dadata'}:
+            raise UserError('Выберите источник проверки.')
         sheets = payload.get('sheets', [''] * len(supplied))
         if (not isinstance(sheets, list) or len(sheets) != len(supplied)
                 or any(not isinstance(value, str) or len(value) > 31 for value in sheets)):
@@ -173,8 +177,8 @@ class Application:
         if not isinstance(token, str) or len(token) > 256 or '\n' in token or '\r' in token:
             raise UserError('Проверьте API-ключ DaData.')
         token = token.strip()
-        if mode == 'dadata_check' and not token:
-            raise UserError('Введите API-ключ DaData. Без ключа можно запустить обработку по локальным источникам.')
+        if mode == 'dadata' and not token:
+            raise UserError('Введите API-ключ DaData или выберите реестр лицензий.')
         with self.lock:
             if self.active:
                 raise UserError('Уже идёт обработка. Дождитесь её завершения.')
@@ -251,6 +255,7 @@ class Application:
         self.finish(job_id, **self.result_fields(job_id, result))
 
     def result_fields(self, job_id, result):
+        by_name = result.get('identity') == 'school'
         summary = result['full_summary']
         errors = [r['status'] for r in result['resolution']['requests'] if r['status'] != 'OK']
         warnings = list(result.get('warnings', []))
@@ -269,15 +274,19 @@ class Application:
                      'review': summary['Исходных строк на проверку'] + result['summary']['selection_review_rows'],
                      'addresses': summary['Учреждений с адресом'], 'excluded': result['summary'].get('excluded_rows', 0),
                      'verified': sum(bool(g.get('manual_decision')) for g in result['resolution']['groups'])},
-            form_review=[{key: row.get(key, '') for key in ('inn', 'official_name', 'genitive_name', 'checks')}
+            identity=result.get('identity', ''),
+            incomplete_letters=[{'name': row['official_name'], 'groups': row['pending_groups']}
+                                for row in result.get('letters_review', []) if row.get('pending_groups')],
+            form_review=[{key: row.get(key, '') for key in ('school_id' if by_name else 'inn', 'official_name', 'genitive_name', 'checks')}
                          for row in result.get('letters_review', [])
                          if row.get('match_status') in {'АВТО', 'ПРОВЕРЕНО'}
                          and any(word in row.get('checks', '') for word in ('Регистр', 'падеж', 'кавычки'))],
-            review=review_rows(result)[:200],
+            review=review_rows(result) if by_name else review_rows(result)[:200],
             selection_review=[{'name': r.get('name'), 'reason': r.get('selection_reason'),
                                'education': r.get('education_kind')} for r in result['records']
                               if r.get('selection') == 'ПРОВЕРИТЬ_ОТБОР'][:200],
-            warnings=warnings, partial=bool(errors or source_fill.get('errors')), preview=result['schools'][:20],
+            warnings=warnings, partial=bool(errors or source_fill.get('errors') or result.get('license_unavailable')),
+            preview=result['schools'][:20],
             download=f'/api/jobs/{job_id}/download', journal=f'/api/jobs/{job_id}/journal',
             manual_template=f'/api/jobs/{job_id}/manual-template', manual_pending=len(result.get('review', [])),
             filled_sources=[{'source': item['source'], 'file': item['file'],
@@ -308,13 +317,16 @@ class Application:
 
     def decide(self, job_id, payload):
         return self.update_review(job_id, lambda result: apply_choice(
-            result, self.load_manual_decisions(), payload.get('group_id'), payload.get('inn'), payload.get('comment', '')))
+            result, self.load_manual_decisions(), payload.get('group_id'),
+            payload.get('school_id') if result.get('identity') == 'school' else payload.get('inn'),
+            payload.get('comment', '')))
 
     def confirm_form(self, job_id, payload):
         def confirm(result):
-            inn = payload.get('inn')
-            if not isinstance(inn, str) or not valid_inn(inn) or not any(
-                    (group.get('selected') or {}).get('candidate_inn') == inn
+            by_name = result.get('identity') == 'school'
+            code = payload.get('school_id' if by_name else 'inn')
+            if not isinstance(code, str) or not code or not any(
+                    group.get('selected') and candidate_key(group['selected'], by_name) == code
                     for group in result['resolution']['groups']):
                 raise UserError('Выберите подтверждённое учреждение.')
             forms = {}
@@ -325,7 +337,7 @@ class Application:
                 if value.count('«') != value.count('»'):
                     raise UserError('Проверьте парность кавычек.')
                 forms[field] = value.strip()
-            result.setdefault('form_overrides', {})[inn] = {**forms, 'verified': True}
+            result.setdefault('form_overrides', {})[code] = {**forms, 'verified': True}
             return result, None
         return self.update_review(job_id, confirm)
 
@@ -336,7 +348,7 @@ class Application:
             if not group or group.get('selected'):
                 raise UserError('Выберите группу из очереди ручной проверки.')
             record = next(r for r in result['records'] if r['record_id'] == group['record_ids'][0])
-            token = payload.get('token')
+            token = payload.get('token') or self.token
             if not isinstance(token, str) or not token.strip() or len(token) > 256 or any(c in token for c in '\r\n'):
                 raise UserError('Введите ключ DaData.')
             query = ' '.join(filter(None, (record['name'], record.get('region'), record.get('city'))))
@@ -344,6 +356,16 @@ class Application:
                 suggestions = self.client_factory(token.strip()).suggest(query)
             except Exception:
                 raise UserError('Не удалось получить ответ DaData. Проверьте ключ и повторите запрос.') from None
+            if result.get('identity') == 'school':
+                config = json.loads((ROOT / 'config.json').read_text(encoding='utf-8'))
+                _, ranked = choose(record, [convert(s, query) for s in suggestions], config, by_name=True)
+                other = [c for c in result['resolution']['candidates']
+                         if c['group_id'] != group_id or c['source'] != 'DaData']
+                result['resolution']['candidates'] = other + [dict(c, group_id=group_id) for c in ranked]
+                options = [c for c in result['resolution']['candidates'] if c['group_id'] == group_id]
+                group['candidate_count'] = len(options)
+                update_pending_group(group, options)
+                return result, None
             candidates = [dict(assess(record, convert(s, query)), group_id=group_id) for s in suggestions]
             result['dadata_candidates'] = [c for c in result.get('dadata_candidates', [])
                                            if c['group_id'] != group_id] + candidates
@@ -352,6 +374,24 @@ class Application:
                 'group_id': group_id, 'checked_at': datetime.now(timezone.utc).isoformat(),
                 'inns': ', '.join(inns), 'discrepancies': 'Несколько ИНН' if len(inns) > 1 else ''})
             return result, None
+        return self.update_review(job_id, lookup)
+
+    def check_pending(self, job_id, payload):
+        if payload.get('source') != 'dadata':
+            raise UserError('Для автоматической проверки остатка выберите DaData.')
+        token = payload.get('token') or self.token
+        if not isinstance(token, str) or not token.strip() or len(token) > 256 or any(c in token for c in '\r\n'):
+            raise UserError('Введите API-ключ DaData в настройках.')
+
+        def lookup(result):
+            if result.get('identity') != 'school':
+                raise UserError('Для проверки остатка начните новый прогон в текущей версии.')
+            config = json.loads((ROOT / 'config.json').read_text(encoding='utf-8'))
+            search(result, self.registry, config, source='dadata', licenses_path=self.licenses,
+                   cache=self.cache, client=self.client_factory(token.strip()),
+                   pending_only=True, manual_decisions=self.load_manual_decisions())
+            return result, None
+
         return self.update_review(job_id, lookup)
 
     def update_review(self, job_id, operation):
@@ -381,7 +421,7 @@ class Application:
             with self.lock:
                 self.active = None
 
-    def run(self, job_id, uploaded, token='', mode='cascade', sheets=None):
+    def run(self, job_id, uploaded, token='', mode='registry', sheets=None):
         was_cancelled = False
         directory = self.storage / job_id
         try:
@@ -397,20 +437,21 @@ class Application:
                 paths.append(path)
                 sheet_names[str(path.resolve())] = sheets[index] if sheets else ''
             config = json.loads((ROOT / 'config.json').read_text(encoding='utf-8'))
-            records, sources = read_records(paths, should_cancel=lambda: self.check_cancel(job_id), sheet_names=sheet_names, config=config)
+            records, sources = read_records(paths, should_cancel=lambda: self.check_cancel(job_id),
+                                            sheet_names=sheet_names, config=config, by_name=True)
             self.check_cancel(job_id)
             if len(records) > 5000:
                 raise UserError('В прототипе можно обработать до 5 000 строк за запуск. Разделите таблицу.')
-            result = process(records, config)
+            result = process(records, config, by_name=True)
             self.check_cancel(job_id)
             result.update(sources=sources, created_at_utc=datetime.now(timezone.utc).isoformat())
-            phase = 'Обрабатываем по ТЗ: реестры и DaData' if token else 'Ищем организации в локальных источниках без DaData'
+            phase = 'Ищем в DaData' if mode == 'dadata' else 'Ищем в реестре лицензий'
             self.change(job_id, phase=phase, progress=8, total=len(result['groups']))
-            client = self.client_factory(token) if token else None
+            client = self.client_factory(token) if mode == 'dadata' else None
             search(result, self.registry, config, licenses_path=self.licenses,
                 cache=self.cache, client=client, manual_decisions=load_store(self.decisions_store),
                 on_progress=lambda done, total: self.progress(job_id, done, total),
-                check_cancel=lambda: self.check_cancel(job_id))
+                check_cancel=lambda: self.check_cancel(job_id), source=mode)
             self.check_cancel(job_id)
             self.change(job_id, phase='Собираем итоговую таблицу', progress=93)
             aggregate(result)
@@ -542,7 +583,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {'token_configured': False, 'token_saved': False})
             except UserError as error:
                 return self.send(400, {'error': str(error)})
-        import_match = re.fullmatch(r'/api/jobs/([a-f0-9]{32})/(decisions-import|decisions|dadata|confirm-form)', self.path)
+        import_match = re.fullmatch(r'/api/jobs/([a-f0-9]{32})/(decisions-import|decisions|dadata|confirm-form|check-pending)', self.path)
         if self.path not in {'/api/jobs', '/api/sheets'} and not import_match:
             return self.send(404, {'error': 'Не найдено.'})
         try:
@@ -558,7 +599,8 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(payload, dict):
                     raise UserError('Неверные параметры запроса.')
                 handlers = {'decisions-import': self.app.import_decisions, 'decisions': self.app.decide,
-                            'dadata': self.app.check_dadata, 'confirm-form': self.app.confirm_form}
+                            'dadata': self.app.check_dadata, 'confirm-form': self.app.confirm_form,
+                            'check-pending': self.app.check_pending}
                 return self.send(200, handlers[import_match[2]](import_match[1], payload))
             if self.path == '/api/sheets':
                 return self.send(200, self.app.inspect(payload))

@@ -10,7 +10,6 @@ import tempfile
 import threading
 import time
 import unittest
-import zipfile
 from unittest.mock import patch
 from openpyxl import Workbook, load_workbook
 from ou_processor.web import Application, Handler, JobCancelled, UserError, unpack_uploads
@@ -36,7 +35,7 @@ def school_upload():
 
 @patch.dict(os.environ, {'DADATA_API_KEY': ''})
 class UploadTests(unittest.TestCase):
-    def test_filled_source_is_listed_and_downloadable(self):
+    def test_only_final_report_is_downloadable(self):
         class Probe:
             def __init__(self, app, path):
                 self.app = app
@@ -58,20 +57,20 @@ class UploadTests(unittest.TestCase):
                 time.sleep(.01)
             job = app.snapshot(job_id)
             self.assertEqual(job['status'], 'done', job.get('error'))
-            self.assertEqual(len(job['filled_sources']), 1)
-            probe = Probe(app, job['filled_sources'][0]['url'])
+            self.assertEqual(job['filled_sources'], [])
+            probe = Probe(app, job['download'])
             Handler.do_GET(probe)
             self.assertEqual(probe.response[0], 200)
             self.assertTrue(probe.response[3])
             downloaded = load_workbook(io.BytesIO(probe.response[1]))
-            self.assertEqual(downloaded.sheetnames, ['Sheet'])
+            self.assertIn('Исходные записи', downloaded.sheetnames)
             downloaded.close()
 
             unknown = Probe(app, f'/api/jobs/{job_id}/filled-sources/99')
             Handler.do_GET(unknown)
             self.assertEqual(unknown.response[0], 404)
 
-    def test_formula_book_produces_filled_copy_preserving_formula(self):
+    def test_formula_book_preserves_original_without_creating_a_copy(self):
         workbook = Workbook()
         workbook.active.append(['Образовательное учреждение', 'Вид образования', 'ФИО', 'Личное дело.Номер'])
         workbook.active.append(['ГБОУ г. Москвы «Школа № 1»', 'Среднее общее', 'Иванов Иван', '0001'])
@@ -79,35 +78,30 @@ class UploadTests(unittest.TestCase):
         stream = io.BytesIO()
         workbook.save(stream)
         payload = {'name': 'formulas.xlsx', 'data': base64.b64encode(stream.getvalue()).decode()}
-        with tempfile.TemporaryDirectory() as root:
-            cache = {
-                'ГБОУ г. Москвы «Школа № 1» Москва': {
-                    'status': 'OK',
-                    'candidates': [dict(candidate_inn='123', candidate_name='ГБОУ школа № 1',
-                        candidate_ogrn='456', postal_code='123456', region='Москва', city='Москва',
-                        address='Москва, ул А, д 1', legal_status='ACTIVE', branch_type='MAIN',
-                        source='DaData')],
-                },
-            }
-            (Path(root) / 'cache.json').write_text(json.dumps(cache), encoding='utf-8')
-            app = Application(Path(root) / 'runs', Path(root) / 'registry', Path(root) / 'cache.json')
-            job_id = app.start({'files': [payload], 'offline': True})
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = Application(root / 'runs', root / 'registry', root / 'cache.json', licenses=root / 'licenses')
+            job_id = app.start({'files': [payload]})
             for _ in range(500):
                 if app.snapshot(job_id)['status'] != 'running':
                     break
                 time.sleep(.01)
             job = app.snapshot(job_id)
             self.assertEqual(job['status'], 'done', job.get('error'))
-            self.assertFalse(job['partial'])
-            self.assertEqual(len(job['filled_sources']), 1)
-            filled = Path(root) / 'runs' / job_id / 'result' / 'filled_sources' / job['filled_sources'][0]['file']
-            with zipfile.ZipFile(filled) as actual, zipfile.ZipFile(io.BytesIO(stream.getvalue())) as original:
-                self.assertEqual(actual.read('xl/worksheets/sheet2.xml'), original.read('xl/worksheets/sheet2.xml'))
+            folder = root / 'runs' / job_id
+            self.assertFalse((folder / 'result' / 'filled_sources').exists())
+            self.assertEqual((folder / 'inputs' / '0' / 'formulas.xlsx').read_bytes(), stream.getvalue())
+            report = load_workbook(folder / 'result' / 'schools.xlsx', read_only=True)
+            try:
+                fields = next(report['Исходные записи'].values)
+                self.assertIn('Найденное полное название в родительном падеже', fields)
+                self.assertIn('Найденный индекс', fields)
+            finally:
+                report.close()
 
     # Порог из файла настроек текущего запуска влияет на подбор и итоговый Excel.
     def test_processing_uses_current_config_threshold(self):
         config = json.loads((Path(__file__).resolve().parents[1] / 'config.json').read_text(encoding='utf-8'))
-        config['allow_accreditation_fallback'] = True
         cached = dict(candidate_inn='123', candidate_name='ГБОУ школа № 1', candidate_ogrn='456',
             postal_code='123456', region='Москва', city='Москва', address='Москва, ул А, д 1',
             legal_status='ACTIVE', branch_type='MAIN', source='DaData')
@@ -116,15 +110,7 @@ class UploadTests(unittest.TestCase):
                 root = Path(root)
                 config['scoring']['thresholds']['auto_match_min_score'] = threshold
                 (root / 'config.json').write_text(json.dumps(config), encoding='utf-8')
-                (root / 'cache.json').write_text(json.dumps({
-                    'ГБОУ г. Москвы «Школа № 1» Москва': {'status': 'OK', 'candidates': [cached]},
-                    '123': {'status': 'OK', 'candidates': [cached]},
-                }), encoding='utf-8')
-                class Client:
-                    def suggest(self, query):
-                        return []
-                app = Application(root / 'runs', root / 'registry', root / 'cache.json',
-                                  client_factory=lambda token: Client())
+                app = Application(root / 'runs', root / 'registry', root / 'cache.json')
                 app.jobs['configured'] = {'status': 'running'}
                 class Registry:
                     metadata = {}
@@ -132,8 +118,8 @@ class UploadTests(unittest.TestCase):
                     def __init__(self, *args, **kwargs):
                         pass
                     def search(self, record):
-                        return [{**cached, 'source': 'Реестр аккредитации'}], False
-                with patch('ou_processor.web.ROOT', root), patch('ou_processor.workflow.RegistrySearch', Registry):
+                        return [{**cached, 'source': 'Реестр лицензий'}], False
+                with patch('ou_processor.web.ROOT', root), patch('ou_processor.workflow.LicenseSearch', Registry):
                     app.run('configured', unpack_uploads([school_upload()]), token='test-key')
                 job = app.snapshot('configured')
                 self.assertEqual(job['status'], 'done', job.get('error'))
@@ -223,7 +209,7 @@ class UploadTests(unittest.TestCase):
 
     def test_cancel_stops_worker_and_removes_uploaded_file(self):
         entered, release = threading.Event(), threading.Event()
-        def paused_read(paths, should_cancel, sheet_names, config=None):
+        def paused_read(paths, should_cancel, sheet_names, config=None, *, by_name=False):
             entered.set()
             release.wait(5)
             should_cancel()

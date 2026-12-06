@@ -3,6 +3,9 @@ from collections import defaultdict
 import re
 import unicodedata
 
+from .normalization import normalize
+from .school_identity import candidate_key, school_name_key, INCOMPATIBLE_REASONS
+
 
 LETTER_COLUMNS = [
     ("letter_number", "Номер письма"),
@@ -304,6 +307,19 @@ _GENITIVE_ADJECTIVES = {
     "основная": "основной",
     "начальная": "начальной",
     "общеобразовательная": "общеобразовательной",
+    "казенная": "казенной",
+    "казённая": "казённой",
+    "коррекционное": "коррекционного",
+    "республиканское": "республиканского",
+    "общеобразовательный": "общеобразовательного",
+    "профессиональный": "профессионального",
+    "политехнический": "политехнического",
+    "педагогический": "педагогического",
+    "технологический": "технологического",
+    "медицинский": "медицинского",
+    "городское": "городского",
+    "региональное": "регионального",
+    "специальное": "специального",
     "специальная": "специальной",
     "коррекционная": "коррекционной",
     "профессиональная": "профессиональной",
@@ -323,6 +339,9 @@ _NOUNS = {
     "колледж": "колледжа",
     "техникум": "техникума",
     "лицей": "лицея",
+    "училище": "училища",
+    "комплекс": "комплекса",
+    "школа-гимназия": "школы-гимназии",
 }
 
 
@@ -337,6 +356,9 @@ _PRESERVED_GENITIVE_TAIL = re.compile(
     r"профессионального|общего|дошкольного)\s+)*образования"
     r"|(?i:г\.\s*[а-яё-]+|(?:городского округа|г\.о\.|муниципального образования город)\s+[а-яё-]+)"
     r"|(?i:республики марий эл|с углубл[её]нным изучением отдельных предметов)"
+    r"|(?i:города\s+[а-яё-]+|республики\s+[а-яё-]+|[а-яё-]+\s+народной\s+республики)"
+    r"|(?i:[а-яё-]+(?:ого|его)\s+городского\s+округа)"
+    r"|(?i:ханты-мансийского автономного округа\s*[-–—]\s*югры)"
     r"|(?i:имени|им\.)\s+(?:[А-ЯЁ]\.\s*)*[А-ЯЁ][а-яё-]+(?:\s+[А-ЯЁ][а-яё-]+){0,2}"
     r"|[-–—]|№\s*\d+"
 )
@@ -362,11 +384,14 @@ def genitive_official_name(name):
         return "", False
 
     outside, separator, inside = name.partition("«")
+    outside = re.sub(r"(?i)\b(?:no|n)\s*(?=\d)", "№ ", outside)
     words = outside.strip().split()
     converted = list(words)
     index, has_head = 0, False
 
     while index < len(words):
+        if has_head and words[index].casefold() in {"имени", "им."}:
+            break
         preserved = _preserved_tail_length(words, index) if has_head else 0
         if preserved:
             index += preserved
@@ -380,6 +405,21 @@ def genitive_official_name(name):
                     return "", False
                 converted[index] = _initial_case(_GENITIVE_FORMS[word.casefold()], word)
             index += 1
+        # Топонимическое определение перед «средняя школа» или «гимназия».
+        word = words[index] if index < len(words) else ''
+        topo = re.fullmatch(r"[а-яё-]+(?:ск|цк)(ая|ий|ое)", word, re.IGNORECASE)
+        following = words[index + 1].casefold() if index + 1 < len(words) else ''
+        if topo and not word.isupper() and following in {*_GENITIVE_ADJECTIVES, *_NOUNS}:
+            converted[index] = word[:-2] + ("ой" if topo[1].lower() == "ая" else "ого")
+            if not has_head and word[0].islower() and index == 0:
+                converted[index] = converted[index].capitalize()
+            index += 1
+            continue
+        compound = re.fullmatch(r"[а-яё]+-[а-яё]+(ский|ческий|ический)", word, re.IGNORECASE)
+        if compound and not word.isupper() and following in _NOUNS:
+            converted[index] = word[:-2] + "ого"
+            index += 1
+            continue
         if index == len(words) or words[index].casefold() not in _NOUNS or words[index].isupper():
             return "", False
         converted[index] = _initial_case(_NOUNS[words[index].casefold()], words[index])
@@ -490,17 +530,17 @@ def _preferred_candidates(groups):
     return primary or candidates
 
 
-def _prepare_one(inn, groups, students, override=None):
+def _prepare_one(inn, groups, students, override=None, *, by_name=False):
     checks = []
     candidates = _preferred_candidates(groups)
     chosen = candidates[0] if candidates else {}
 
-    if not valid_inn(inn):
+    if not by_name and not valid_inn(inn):
         checks.append("ИНН не прошёл проверку контрольной суммы")
 
     if not candidates:
         checks.append(
-            "Нет выбранной записи с подтверждённым ИНН"
+            "Учреждение не подтверждено" if by_name else "Нет выбранной записи с подтверждённым ИНН"
         )
 
     official_names = {
@@ -652,7 +692,7 @@ def _prepare_one(inn, groups, students, override=None):
             if not checks else "Проверить"
         ),
         "letter_type": kind,
-        "inn": inn,
+        ("school_id" if by_name else "inn"): inn,
         "official_name": official_name,
         "genitive_name": genitive,
         "students": ", ".join(people_names),
@@ -672,9 +712,46 @@ def _prepare_one(inn, groups, students, override=None):
     }
 
 
+def pending_school_groups(result):
+    groups = {group['group_id']: group for group in result['resolution']['groups']}
+    selected = {gid: candidate_key(group['selected'], True) for gid, group in groups.items()
+                if group.get('selected')}
+    confirmed_codes = set(selected.values())
+    related = defaultdict(set)
+    for candidate in result['resolution']['candidates']:
+        gid, code = candidate['group_id'], candidate_key(candidate, True)
+        if gid not in selected and gid in groups and code in confirmed_codes and not (
+                INCOMPATIBLE_REASONS.intersection(candidate.get('reasons', []))):
+            related[code].add(gid)
+    for pair in result.get('possible_matches', []):
+        left, right = pair['left_group'], pair['right_group']
+        for confirmed, pending in ((left, right), (right, left)):
+            if confirmed in selected and pending in groups and pending not in selected:
+                related[selected[confirmed]].add(pending)
+    # Даже если источник не вернул кандидата повторно, полное совпадение
+    # одного из вариантов названия с известной географией даёт повод проверить.
+    records = {record['record_id']: record for record in result['records']}
+    by_name = defaultdict(set)
+    for gid, code in selected.items():
+        group = groups[gid]
+        first = records[group['record_ids'][0]]
+        for name in (group['source_name'], group['selected']['candidate_name'], group['selected'].get('short_name', '')):
+            if name and first.get('region') and first.get('city'):
+                by_name[(school_name_key(name), normalize(first['region']), normalize(first['city']))].add(code)
+    for gid in groups.keys() - selected.keys():
+        group = groups[gid]
+        first = records[group['record_ids'][0]]
+        key = (school_name_key(group['source_name']), normalize(first.get('region')), normalize(first.get('city')))
+        for code in by_name.get(key, ()):
+            related[code].add(gid)
+    return related
+
+
 def prepare_letters(result, overrides=None):
     overrides = overrides or {}
 
+    by_name = result.get("identity") == "school"
+    id_field = "school_id" if by_name else "inn"
     groups_by_inn = defaultdict(list)
     unresolved = []
 
@@ -684,10 +761,8 @@ def prepare_letters(result, overrides=None):
 
         selected = group.get("selected")
 
-        if selected and _value(
-            selected.get("candidate_inn")
-        ):
-            inn = _value(selected["candidate_inn"])
+        if selected and candidate_key(selected, by_name):
+            inn = candidate_key(selected, by_name)
             groups_by_inn[inn].append(group)
         else:
             unresolved.append(group)
@@ -700,10 +775,11 @@ def prepare_letters(result, overrides=None):
     students_by_inn = defaultdict(list)
 
     for entry in result.get("students", []):
-        inn = _value(entry.get("inn"))
+        inn = _value(entry.get(id_field))
         students_by_inn[inn].append(entry)
 
     rows = []
+    related = pending_school_groups(result) if by_name else {}
 
     for inn, groups in sorted(groups_by_inn.items()):
         row = _prepare_one(
@@ -711,6 +787,7 @@ def prepare_letters(result, overrides=None):
             groups,
             students_by_inn.get(inn, []),
             overrides.get(inn),
+            by_name=by_name,
         )
 
         member_ids = {
@@ -729,6 +806,11 @@ def prepare_letters(result, overrides=None):
                 "\n" if row["checks"] else ""
             ) + "В исходных записях отсутствует ФИО"
 
+        if related.get(inn):
+            row["status"] = "Проверить"
+            row["pending_groups"] = sorted(related[inn])
+            row["checks"] = "\n".join(filter(None, (row["checks"],
+                f"Возможно, список поступивших неполный. Связанных групп на проверке: {len(related[inn])}.")))
         rows.append(row)
 
     for group in unresolved:
@@ -751,15 +833,16 @@ def prepare_letters(result, overrides=None):
 
         proposal = group.get('review_candidate')
         proposed_group = {**group, 'selected': proposal} if proposal else group
-        row = _prepare_one(proposal['candidate_inn'] if proposal else '', [proposed_group], students)
+        row = _prepare_one(candidate_key(proposal, by_name) if proposal else '', [proposed_group], students,
+                           by_name=by_name)
         row['status'] = 'Проверить'
         if not proposal:
             row['official_name'] = _value(group.get('source_name'))
-        row['checks'] += '\n' + group.get('decision_reason', 'ИНН требует подтверждения')
+        row['checks'] += '\n' + group.get('decision_reason', 'Учреждение требует подтверждения')
 
         row["checks"] += (
-            "\nНельзя объединять записи без "
-            "подтверждённого ИНН"
+            "\nУчреждение нужно подтвердить перед объединением." if by_name else
+            "\nНельзя объединять записи без подтверждённого ИНН"
         )
 
         rows.append(row)
@@ -777,7 +860,7 @@ def prepare_letters(result, overrides=None):
     def sort_key(row):
         return (
             row["official_name"].casefold(),
-            row["inn"],
+            row[id_field],
         )
 
     ready.sort(key=sort_key)
@@ -796,8 +879,8 @@ def prepare_letters(result, overrides=None):
         ogrns = {c.get('candidate_ogrn') for c in selected if c.get('candidate_ogrn')}
         statuses = {g.get('status', '') for g in groups}
         comments = sorted({g['manual_comment'] for g in groups if g.get('manual_comment')})
-        match_status = ('ПРОВЕРЕНО' if row['inn'] and 'ПРОВЕРЕНО' in statuses
-                        else 'АВТО' if row['inn'] and statuses <= {'АВТО', 'СОПОСТАВЛЕНО'}
+        match_status = ('ПРОВЕРЕНО' if row[id_field] and 'ПРОВЕРЕНО' in statuses
+                        else 'АВТО' if row[id_field] and statuses <= {'АВТО', 'СОПОСТАВЛЕНО'}
                         else 'ПРОВЕРИТЬ' if statuses == {'ПРОВЕРИТЬ'} else 'ВРУЧНАЯ')
         flags = {flag for r in members for flag in r.get('flags', [])}
         if not row['postal_code']:

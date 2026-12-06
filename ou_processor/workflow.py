@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 
-from .resolution import LicenseSearch, RegistrySearch, SearchCache, resolve
+from .resolution import LicenseSearch, RegistrySearch, SearchCache, queries, resolve, resolve_source
 
 
 class _AvailableIndex:
@@ -27,7 +27,12 @@ class _AvailableIndex:
 
 
 def search(result, registry_path, config, *, licenses_path=None, cache=None, client=None,
-           on_progress=None, check_cancel=None, manual_decisions=None):
+           on_progress=None, check_cancel=None, manual_decisions=None, source=None,
+           pending_only=False):
+    if source is not None:
+        return search_source(result, config, source, licenses_path=licenses_path, cache=cache, client=client,
+                             on_progress=on_progress, check_cancel=check_cancel,
+                             manual_decisions=manual_decisions, pending_only=pending_only)
     warnings, opened = [], []
     registry = licenses = None
     result['processing_mode'] = 'cascade' if client is not None else 'registry'
@@ -68,8 +73,66 @@ def search(result, registry_path, config, *, licenses_path=None, cache=None, cli
     return result
 
 
+def search_source(result, config, source, *, licenses_path, cache, client, on_progress=None,
+                  check_cancel=None, manual_decisions=None, pending_only=False):
+    warnings = list(result.get('warnings', [])) if pending_only else []
+    index = api = None
+    if source == 'registry':
+        try:
+            index = LicenseSearch(licenses_path, config=config, by_name=True)
+        except (ValueError, OSError, KeyError, sqlite3.Error):
+            warnings.append('Локальный реестр недоступен: реестр лицензий. Загрузите снимок и повторите обработку.')
+        search_index = _AvailableIndex(index, warnings, 'реестра лицензий') if index else None
+    elif source == 'dadata':
+        if client is None:
+            raise ValueError('Для режима DaData нужен API-ключ.')
+        api = SearchCache(cache, client)
+        api.max_requests = config.get('dadata_max_requests', 10000)
+        search_index = None
+    else:
+        raise ValueError('Неизвестный источник поиска.')
+
+    def lookup(record, group_id):
+        if search_index:
+            return search_index.search(record)
+        if api is None:
+            return [], False
+        found = []
+        for query in queries(record, config):
+            if check_cancel:
+                check_cancel()
+            found.extend(api.search(query, group_id))
+        return found, False
+
+    try:
+        resolve_source(result, source, lookup, config, on_progress=on_progress, check_cancel=check_cancel,
+                       manual_decisions=manual_decisions, pending_only=pending_only,
+                       source_available=lambda: search_index is not None and not search_index.failed)
+    finally:
+        if index is not None:
+            index.connection.close()
+    resolution = result['resolution']
+    if index is not None:
+        resolution['license'] = index.metadata
+    if source == 'registry':
+        result['license_unavailable'] = search_index is None or search_index.failed
+    if api is not None:
+        resolution['requests'].extend(api.requests)
+        resolution['actual_requests'] += api.actual_requests
+        if api.warning:
+            warnings.append(api.warning)
+        errors = sorted({request['status'] for request in api.requests if request['status'] != 'OK'})
+        if errors:
+            warnings.append('DaData выполнен не полностью: ' + ', '.join(errors))
+    result['processing_mode'] = source
+    result['warnings'] = list(dict.fromkeys(warnings))
+    return result
+
+
 def write_log(result, destination):
     """Сохранять причины и происхождение решений отдельно от персональных данных."""
+    by_name = result.get('identity') == 'school'
+    candidate_id_field = 'school_id' if by_name else 'candidate_inn'
     candidates = {}
     for candidate in result['resolution'].get('candidates', []):
         candidates.setdefault(candidate['group_id'], []).append(candidate)
@@ -78,7 +141,8 @@ def write_log(result, destination):
         selected = group['selected'] or {}
         groups.append({
             'group_id': group['group_id'], 'record_ids': group['record_ids'],
-            'status': group['status'], 'decision_reason': group.get('decision_reason', ''), 'selected_inn': selected.get('candidate_inn', ''),
+            'status': group['status'], 'decision_reason': group.get('decision_reason', ''),
+            'school_id' if by_name else 'selected_inn': selected.get(candidate_id_field, ''),
             'source': selected.get('source', ''), 'source_url': selected.get('source_url', ''),
             'score': selected.get('score'), 'license_used': group.get('license_used', False),
             'license_truncated': group.get('license_truncated', False),
@@ -87,7 +151,7 @@ def write_log(result, destination):
             'manual_decision': group.get('manual_decision', False),
             'manual_comment': group.get('manual_comment', ''),
             'manual_reviewed_at': group.get('manual_reviewed_at', ''),
-            'candidates': [{k: c.get(k) for k in ('candidate_inn', 'source', 'source_url', 'score', 'eligible', 'reasons')}
+            'candidates': [{k: c.get(k) for k in (candidate_id_field, 'source', 'source_url', 'score', 'eligible', 'reasons')}
                            for c in candidates.get(group['group_id'], [])],
         })
     log = {

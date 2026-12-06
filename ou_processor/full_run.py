@@ -14,6 +14,7 @@ import zipfile
 from xml.etree.ElementTree import ParseError
 
 from openpyxl import Workbook
+from openpyxl.worksheet.hyperlink import Hyperlink
 from openpyxl.utils.exceptions import InvalidFileException
 
 from .dadata import DaDataClient
@@ -22,17 +23,19 @@ from .letters import (
     prepare_letters,
     postal_details,
     LETTER_COLUMNS,
-    valid_inn,
 )
 from .input import list_sheets, read_records
 from .manual_review import DEFAULT_STORE, apply_import, load_result, load_store, save_store, template_bytes
 from .normalization import normalize
+from .school_identity import candidate_key, INCOMPATIBLE_REASONS
 from .pipeline import process
 from .source_fill import fill_source_copies
 from .workflow import search, write_log
 
 
 def aggregate(result):
+    by_name = result.get("identity") == "school"
+    id_field = "school_id" if by_name else "inn"
     records = {
         r["record_id"]: r
         for r in result["records"]
@@ -52,7 +55,7 @@ def aggregate(result):
         ]
 
         if selected:
-            buckets[selected["candidate_inn"]].append(
+            buckets[candidate_key(selected, by_name)].append(
                 (resolution, members)
             )
         else:
@@ -68,17 +71,25 @@ def aggregate(result):
             top = {}
 
             for option in options:
+                if by_name and INCOMPATIBLE_REASONS.intersection(option["reasons"]):
+                    continue
                 top.setdefault(
-                    option["candidate_inn"], option
+                    candidate_key(option, by_name), option
                 )
 
             top = list(top.values())[:3]
 
             reasons = sorted({
                 reason
-                for option in top
+                for option in (top or options[:3])
                 for reason in option["reasons"]
             })
+            if not options:
+                default_reason = "Кандидаты не найдены"
+            elif not by_name:
+                default_reason = "Несколько подходящих ИНН"
+            else:
+                default_reason = "Нужен выбор учреждения" if top else "Нет подходящих кандидатов"
 
             review.append({
                 **resolution,
@@ -98,12 +109,9 @@ def aggregate(result):
                         if r["personal_file_number"]
                     )
                 ),
-                "reason": "\n".join(reasons) or (
-                    "Несколько подходящих ИНН"
-                    if options else "Кандидаты не найдены"
-                ),
+                "reason": "\n".join(reasons) or default_reason,
                 "top_candidates": "\n\n".join(
-                    f"{c['candidate_inn']} | "
+                    f"{candidate_key(c, by_name)} | "
                     f"{c['candidate_name']} | "
                     f"{c['address']} | {c['source']} | балл {c['score']}"
                     for c in top
@@ -116,8 +124,8 @@ def aggregate(result):
         for record in members:
             record['manual_comment'] = resolution.get('manual_comment', '')
             record['manual_reviewed_at'] = resolution.get('manual_reviewed_at', '')
-            record["resolved_inn"] = (
-                selected["candidate_inn"]
+            record["school_id" if by_name else "resolved_inn"] = (
+                candidate_key(selected, by_name)
                 if selected else ""
             )
             record["resolution_status"] = resolution["status"]
@@ -209,7 +217,7 @@ def aggregate(result):
 
             students.append({
                 "school_name": candidate["candidate_name"],
-                "inn": inn,
+                id_field: inn,
                 "address": address,
                 "student": person["name"],
                 "file": person["file"],
@@ -218,14 +226,14 @@ def aggregate(result):
                 ),
             })
 
-        by_name = {}
+        people_by_name = {}
         for person in people:
             key = normalize(person["name"]).replace("ё", "е") if person["name"] else tuple(person["record_ids"])
-            entry = by_name.setdefault(key, {"name": person["name"], "files": []})
+            entry = people_by_name.setdefault(key, {"name": person["name"], "files": []})
             entry["files"].append(person["file"] or "Номер отсутствует")
         notes = []
         if any(entry["name"] and len(set(entry["files"]) - {"Номер отсутствует"}) > 1
-               for entry in by_name.values()):
+               for entry in people_by_name.values()):
             notes.append("Одно ФИО связано с разными личными делами — проверить возможных тёзок")
 
         if any(
@@ -267,11 +275,11 @@ def aggregate(result):
         schools.append({
             "school_name": candidate["candidate_name"],
             "address": address,
-            "students": "\n".join(entry["name"] or "ФИО отсутствует" for entry in by_name.values()),
-            "files": "\n".join(", ".join(entry["files"]) for entry in by_name.values()),
-            "student_count": sum(bool(entry["name"]) for entry in by_name.values()),
-            "inn": inn,
-            "ogrn": candidate["candidate_ogrn"],
+            "students": "\n".join(entry["name"] or "ФИО отсутствует" for entry in people_by_name.values()),
+            "files": "\n".join(", ".join(entry["files"]) for entry in people_by_name.values()),
+            "student_count": sum(bool(entry["name"]) for entry in people_by_name.values()),
+            id_field: inn,
+            "ogrn": candidate.get("candidate_ogrn", ""),
             "postal_code": candidate["postal_code"],
             "region": candidate["region"],
             "source": candidate["source"],
@@ -316,7 +324,7 @@ def aggregate(result):
             for group in groups
             if not group["selected"]
         ),
-        "Учреждений без повторов по ИНН": len(schools),
+        ("Учреждений без повторов" if by_name else "Учреждений без повторов по ИНН"): len(schools),
         "Учреждений с адресом": sum(
             bool(row["address"]) for row in schools
         ),
@@ -375,7 +383,7 @@ def _manual_review_rows(result):
     rows = []
 
     for item in result.get("review", []):
-        if item.get("status") == "ПРОВЕРИТЬ":
+        if item.get("status") == "ПРОВЕРИТЬ" and result.get("identity") != "school":
             continue
         rows.append({
             "kind": "Сопоставление",
@@ -411,6 +419,7 @@ def _manual_review_rows(result):
             "kind": "Данные письма",
             "source_name": item.get("official_name", ""),
             "inn": item.get("inn", ""),
+            "school_id": item.get("school_id", ""),
             "region": "",
             "city": "",
             "status": item.get("status", "Проверить"),
@@ -532,14 +541,31 @@ def save(result, output, overrides=None):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
 
-    source_fill = fill_source_copies(result, output)
-    result["source_fill"] = source_fill
-    _extend_task6_summary(result, source_fill)
+    by_name = result.get("identity") == "school"
+    if by_name:
+        letters = {row["school_id"]: row for row in result["letters_ready"] + result["letters_review"]
+                   if row["school_id"] and row.get("match_status") in {"АВТО", "ПРОВЕРЕНО"}}
+        for record in result["records"]:
+            letter = letters.get(record.get("school_id"), {})
+            for field in ("official_name", "genitive_name", "address", "postal_code"):
+                record["found_" + field] = letter.get(field, "")
+        result["full_summary"]["Писем с возможным неполным списком"] = sum(
+            bool(row.get("pending_groups")) for row in result["letters_review"])
+    else:
+        source_fill = fill_source_copies(result, output)
+        result["source_fill"] = source_fill
+        _extend_task6_summary(result, source_fill)
+
+    def report_table(book, name, rows, columns):
+        if by_name:
+            columns = [("school_id", "Код учреждения") if key in {"inn", "candidate_inn"} else (key, label)
+                       for key, label in columns if key not in {"confirmed_inn", "resolved_inn"}]
+        return add_table(book, name, rows, columns)
 
     book = Workbook()
     book.remove(book.active)
 
-    main = add_table(
+    main = report_table(
         book,
         "Учреждения",
         result["schools"],
@@ -573,7 +599,7 @@ def save(result, output, overrides=None):
     }.items():
         main.column_dimensions[col].width = width
 
-    add_table(
+    report_table(
         book,
         "Ученики и дела",
         result["students"],
@@ -591,15 +617,15 @@ def save(result, output, overrides=None):
                    if row.get('match_status') in {'АВТО', 'ПРОВЕРИТЬ', 'ПРОВЕРЕНО'}]
     for number, row in enumerate(all_letters, 1):
         row['letter_number'] = number
-    add_table(
+    letter_sheet = report_table(
         book,
         "Письма",
         all_letters,
-        LETTER_COLUMNS,
+        LETTER_COLUMNS + ([("pending_groups", "Группы с возможным неполным списком")] if by_name else []),
     )
 
     manual_rows = _manual_review_rows(result)
-    review_sheet = add_table(
+    review_sheet = report_table(
         book,
         "Ручная проверка",
         manual_rows,
@@ -623,6 +649,16 @@ def save(result, output, overrides=None):
             ("record_ids", "Исходные записи"),
         ],
     )
+    if by_name:
+        group_rows = {item["group_id"]: index for index, item in enumerate(manual_rows, 2)
+                      if item.get("group_id") and item.get("kind") == "Сопоставление"}
+        for index, row in enumerate(all_letters, 2):
+            pending = [gid for gid in row.get("pending_groups", []) if gid in group_rows]
+            if pending:
+                cell = letter_sheet.cell(index, letter_sheet.max_column)
+                cell.value = "\n".join(pending)
+                cell.hyperlink = Hyperlink(ref=cell.coordinate, location=f"'Ручная проверка'!A{group_rows[pending[0]]}")
+                cell.style = "Hyperlink"
 
     review_sheet.column_dimensions["H"].width = 90
     review_sheet.column_dimensions["G"].width = 55
@@ -664,9 +700,8 @@ def save(result, output, overrides=None):
         {
             "metric": "Единица группировки",
             "value": (
-                "Одно юридическое лицо (ИНН), "
-                "независимо от написания. "
-                "Корпуса не разделены."
+                "Название, тип, номер, населённый пункт, регион и адрес."
+                if by_name else "Одно юридическое лицо (ИНН), независимо от написания. Корпуса не разделены."
             ),
         },
         {
@@ -682,7 +717,7 @@ def save(result, output, overrides=None):
             "value": (
                 "Строки в соседних ячейках совпадают "
                 "по порядку. Полные пары удалены "
-                "как дубли только внутри одного ИНН."
+                "как дубли только внутри одного учреждения."
             ),
         },
         {
@@ -730,6 +765,8 @@ def save(result, output, overrides=None):
             "value": "Ошибки и пропуски вынесены на лист «Ручная проверка»; полный журнал запросов находится на листе «Запросы DaData».",
         },
     ])
+    if by_name:
+        summary = [row for row in summary if row["metric"] != "Копии исходных файлов"]
 
     add_table(
         book,
@@ -741,12 +778,19 @@ def save(result, output, overrides=None):
         ],
     )
 
-    add_table(
+    report_table(
         book,
         "Исходные записи",
         result["records"],
         [
             ("resolved_inn", "Сопоставленный ИНН"),
+            *([
+                ("school_id", "Код учреждения"),
+                ("found_official_name", "Найденное полное название в именительном падеже"),
+                ("found_genitive_name", "Найденное полное название в родительном падеже"),
+                ("found_address", "Найденный адрес"),
+                ("found_postal_code", "Найденный индекс"),
+            ] if by_name else []),
             ("resolution_status", "Результат сопоставления"),
             ("resolution_source", "Источник сопоставления"),
             ('manual_comment', 'Комментарий оператора'),
@@ -809,7 +853,7 @@ def save(result, output, overrides=None):
 
         for candidate in group:
             distinct.setdefault(
-                candidate["candidate_inn"],
+                candidate_key(candidate, by_name),
                 candidate,
             )
 
@@ -817,7 +861,7 @@ def save(result, output, overrides=None):
             list(distinct.values())[:5]
         )
 
-    add_table(
+    report_table(
         book,
         "Кандидаты",
         shortlist,
@@ -873,8 +917,8 @@ def main(argv=None):
     parser.add_argument("inputs", nargs="*", type=Path)
     parser.add_argument('--result', type=Path, help='result.json предыдущего запуска для импорта решений или повторного сохранения')
     parser.add_argument('--import-decisions', type=Path, help='Заполненный шаблон manual_decisions.xlsx')
-    parser.add_argument('--confirm-form', nargs=3, action='append', metavar=('ИНН', 'ИМЕНИТЕЛЬНЫЙ', 'РОДИТЕЛЬНЫЙ'),
-                        help='Подтвердить оба названия для ИНН; можно повторить для нескольких школ')
+    parser.add_argument('--confirm-form', nargs=3, action='append', metavar=('КОД', 'ИМЕНИТЕЛЬНЫЙ', 'РОДИТЕЛЬНЫЙ'),
+                        help='Подтвердить обе формы названия по коду учреждения')
     parser.add_argument('--decisions-store', type=Path, default=DEFAULT_STORE, help='Локальный справочник подтверждений')
     parser.add_argument(
         "--output",
@@ -901,24 +945,35 @@ def main(argv=None):
     parser.add_argument('--sheet', help='Название рабочего листа во всех входных книгах')
     parser.add_argument('--list-sheets', action='store_true', help='Показать листы и завершить без обработки')
     parser.add_argument('--check-dadata', '--online', dest='check_dadata', action='store_true',
-                        help='Совместимый флаг: требовать ключ DaData; с настроенным ключом каскад работает автоматически')
+                        help='Выбрать поиск только через DaData')
+    parser.add_argument('--source', choices=('registry', 'dadata'),
+                        help='Источник поиска. Для новых запусков по умолчанию выбран реестр лицензий.')
     parser.add_argument("--ask-token", action="store_true", help="Запросить API-ключ DaData без отображения ввода")
 
     args = parser.parse_args(argv)
+    if args.check_dadata and args.source not in (None, 'dadata'):
+        parser.error('--check-dadata несовместим с другим источником')
+    source = 'dadata' if args.check_dadata else args.source or ('dadata' if args.ask_token else 'registry')
+    if args.ask_token and source != 'dadata':
+        parser.error('--ask-token требует --source dadata')
 
     if args.result or args.import_decisions:
-        if not args.result or args.inputs or args.list_sheets or args.check_dadata or args.ask_token or args.sheet:
-            parser.error('Повторное сохранение: --result result.json [--import-decisions решения.xlsx] --output новая_папка; без входных книг и DaData')
+        if not args.result or args.inputs or args.list_sheets or args.check_dadata or args.sheet:
+            parser.error('Для повторного сохранения передайте --result и новую папку --output')
+        if args.ask_token and not args.source:
+            parser.error('Для повторного поиска через DaData укажите --source dadata')
+        if args.source and (args.import_decisions or source == 'registry'):
+            parser.error('Для результата можно отдельно перепроверить остаток через DaData')
     elif not args.inputs:
         parser.error('Укажите входные книги или --result')
     if args.list_sheets and args.confirm_form:
         parser.error('--confirm-form требует обработки результата')
 
     form_overrides = {}
-    for inn, official_name, genitive_name in args.confirm_form or []:
-        if not valid_inn(inn) or not official_name.strip() or not genitive_name.strip() or inn in form_overrides:
-            parser.error('--confirm-form требует уникальный действительный ИНН и оба непустых названия')
-        form_overrides[inn] = {"official_name": official_name, "genitive_name": genitive_name, "verified": True}
+    for code, official_name, genitive_name in args.confirm_form or []:
+        if not code or not official_name.strip() or not genitive_name.strip() or code in form_overrides:
+            parser.error('--confirm-form требует уникальный код и оба непустых названия')
+        form_overrides[code] = {"official_name": official_name, "genitive_name": genitive_name, "verified": True}
 
     if args.list_sheets:
         try:
@@ -940,31 +995,37 @@ def main(argv=None):
 
     try:
         decisions = load_store(args.decisions_store)
+        config = json.loads(args.config.read_text(encoding='utf-8'))
         if args.result:
             result = load_result(args.result)
             if args.import_decisions:
                 result, decisions = apply_import(result, args.import_decisions.read_bytes(), decisions)
+            if args.source and result.get('identity') != 'school':
+                parser.error('Для перепроверки остатка нужен результат нового сценария')
         else:
-            config = json.loads(args.config.read_text(encoding='utf-8'))
-            records, sources = read_records(args.inputs, sheet_name=args.sheet, config=config)
-            result = process(records, config)
+            records, sources = read_records(args.inputs, sheet_name=args.sheet, config=config, by_name=True)
+            result = process(records, config, by_name=True)
             result.update(sources=sources, created_at_utc=datetime.now(timezone.utc).isoformat())
-            token = getpass.getpass('API-ключ DaData: ') if args.ask_token else os.environ.get('DADATA_API_KEY', '')
-            if args.check_dadata and not token.strip():
-                parser.error('Для --check-dadata нужен DADATA_API_KEY или --ask-token')
-            client = DaDataClient(token.strip()) if token.strip() else None
+        if not args.result or args.source:
+            client = None
+            if source == 'dadata':
+                token = getpass.getpass('API-ключ DaData: ') if args.ask_token else os.environ.get('DADATA_API_KEY', '')
+                if not token.strip():
+                    parser.error('Для DaData нужен DADATA_API_KEY или --ask-token')
+                client = DaDataClient(token.strip())
 
             def progress(done, total):
                 print(f'Обработано групп: {done}/{total}', file=sys.stderr, flush=True)
 
             search(result, args.registry, config, licenses_path=args.licenses,
-                   cache=args.cache, client=client, on_progress=progress, manual_decisions=decisions)
+                   cache=args.cache, client=client, on_progress=progress, manual_decisions=decisions, source=source,
+                   pending_only=bool(args.result))
         aggregate(result)
-        selected_inns = {str(group['selected']['candidate_inn']) for group in result['resolution']['groups']
+        selected_codes = {candidate_key(group['selected'], result.get('identity') == 'school') for group in result['resolution']['groups']
                          if group.get('selected')}
-        unknown_inns = form_overrides.keys() - selected_inns
-        if unknown_inns:
-            parser.error('--confirm-form: ИНН не найден среди подтверждённых школ: ' + ', '.join(sorted(unknown_inns)))
+        unknown_codes = form_overrides.keys() - selected_codes
+        if unknown_codes:
+            parser.error('--confirm-form: код учреждения не найден: ' + ', '.join(sorted(unknown_codes)))
         save(result, args.output, overrides=form_overrides)
         if args.import_decisions:
             save_store(args.decisions_store, decisions)
@@ -990,7 +1051,8 @@ def main(argv=None):
 
     return (
         2
-        if result["full_summary"]["Ошибка или пропуск запроса"] or result.get('source_fill', {}).get('errors')
+        if (result["full_summary"]["Ошибка или пропуск запроса"] or result.get('source_fill', {}).get('errors')
+            or result.get('license_unavailable'))
         else 0
     )
 

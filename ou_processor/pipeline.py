@@ -6,6 +6,7 @@ import hashlib
 import re
 
 from .geography import extract_geography
+from .school_identity import address_key
 from .normalization import ABBREVIATIONS, abbreviation_flags, expanded_key, institution_type, normalize, numbers, text
 
 
@@ -130,7 +131,7 @@ def education_kind(record, config):
     return "НЕИЗВЕСТНО", "нет распознанных данных", False
 
 
-def process(records, config):
+def process(records, config, *, by_name=False):
     for record in records:
         name = record.get("name", "")
         record["personal_file_number"] = text(record.get("personal_file_number"))
@@ -146,7 +147,9 @@ def process(records, config):
             flags.append("УСТАРЕВШЕЕ_НАИМЕНОВАНИЕ")
         
         # --- ОПРЕДЕЛЕНИЕ СТРАНЫ ---
-        country_label, country_flags = classify_country(record)
+        country_label, country_flags = classify_country(
+            {**record, "inn_raw": ""} if by_name else record
+        )
         record["country"] = country_label
         flags.extend(country_flags)
         if country_label == FOREIGN:
@@ -197,7 +200,7 @@ def process(records, config):
                        "confirmed_inn": "", "official_name": "", "group_id": ""})
                        
     add_region_hypotheses(records)
-    groups = group_records(records)
+    groups = group_records(records, by_name=by_name)
     pairs = possible_matches(groups, records, config)
     
     summary = {
@@ -220,7 +223,15 @@ def process(records, config):
                                                if r["selection"] == "ОТОБРАНО" and r["personal_file_number"]}),
         "flags": dict(Counter(flag for r in records for flag in r["flags"]))
     }
-    return {"summary": summary, "records": records, "groups": groups, "possible_matches": pairs}
+    result = {"summary": summary, "records": records, "groups": groups, "possible_matches": pairs}
+    if by_name:
+        result["identity"] = "school"
+        for record in records:
+            record.pop("confirmed_inn", None)
+            record.pop("inn_raw", None)
+        for group in groups:
+            group.pop("confirmed_inn", None)
+    return result
 
 
 def add_region_hypotheses(records):
@@ -236,12 +247,21 @@ def add_region_hypotheses(records):
             record["flags"].append("РЕГИОН_ГИПОТЕЗА_ИЗ_ДРУГОЙ_СТРОКИ")
 
 
-def group_records(records):
+def group_records(records, *, by_name=False):
     buckets = defaultdict(list)
+    addresses = defaultdict(set)
+    if by_name:
+        for record in records:
+            address = address_key(record.get("school_address_raw"))
+            if record["selection"] == "ОТОБРАНО" and address:
+                addresses[record["normalized_name"], record["region"], record["city"]].add(address)
     for record in records:
         if record["selection"] != "ОТОБРАНО":
             continue
         key = (record["normalized_name"], record["region"], record["city"])
+        if by_name and len(addresses.get(key, ())) > 1:
+            key += (address_key(record.get("school_address_raw")),)
+            record["flags"].append("РАЗНЫЕ_АДРЕСА_ОДНОИМЁННЫХ_ОУ")
         isolate = not record["region"] or not record["city"] or any(
             flag in record["flags"] for flag in ["КОНФЛИКТ_РЕГИОНА", "КОНФЛИКТ_ГОРОДА",
                                                 "ПОДОЗРЕНИЕ_НА_ОБРЕЗКУ", "СТАРЫЙ_ВЫПУСК"])
@@ -258,12 +278,17 @@ def group_records(records):
         personal_file_status = "НОМЕРА_ЕСТЬ_ВО_ВСЕХ_СТРОКАХ"
         if missing:
             personal_file_status = "НОМЕРА_ЕСТЬ_ЧАСТИЧНО" if personal_files else "НЕТ_НОМЕРОВ_В_ИСТОЧНИКЕ"
+        basis = "ОТДЕЛЬНАЯ_СТРОКА"
+        if len(key) == 3:
+            basis = "ИМЯ_РЕГИОН_ГОРОД"
+        elif len(key) == 4 and "РАЗНЫЕ_АДРЕСА_ОДНОИМЁННЫХ_ОУ" in members[0]["flags"]:
+            basis = "ИМЯ_РЕГИОН_ГОРОД_АДРЕС"
         groups.append({"group_id": group_id, "name": members[0]["name"],
                        "personal_file_numbers": personal_files, "personal_file_count": len(personal_files),
                        "rows_without_personal_file": missing, "personal_file_status": personal_file_status,
                        "normalized_name": key[0], "region": key[1], "city": key[2],
                        "row_count": len(members), "record_ids": [m["record_id"] for m in members],
-                       "basis": "ИМЯ_РЕГИОН_ГОРОД" if len(key) == 3 else "ОТДЕЛЬНАЯ_СТРОКА",
+                       "basis": basis,
                        "status": "ПРЕДВАРИТЕЛЬНАЯ", "confirmed_inn": ""})
     return groups
 
@@ -288,7 +313,7 @@ def possible_matches(groups, records, config):
                 same_school_number = (a["institution_type"] == "ШКОЛА" and a["numbers"]
                                       and a["city"] and a["city"] == b["city"])
                 if ka and kb and (score >= config["possible_match_threshold"] or same_school_number):
-                    reason = "Поисковые варианты похожи; требуется подтверждение ИНН"
+                    reason = "Поисковые варианты похожи; нужно проверить, что это одно учреждение"
                     if score < config["possible_match_threshold"]:
                         reason = "Совпали номер, тип и город; названия различаются, требуется проверка"
                     pairs.append({"left_group": left["group_id"], "right_group": right["group_id"],

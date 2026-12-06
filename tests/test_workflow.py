@@ -209,11 +209,11 @@ class WorkflowTests(unittest.TestCase):
                               client_factory=lambda _: Client())
             data = upload()
             info = app.inspect({'files': [data]})[0]
-            job_id = app.start({'files': [data], 'sheets': ['Рабочий']})
+            job_id = app.start({'files': [data], 'sheets': ['Рабочий'], 'mode': 'dadata'})
             job = wait_job(app, job_id)
             self.assertEqual(job['status'], 'done', job.get('error'))
             log = json.loads((root / 'runs' / job_id / 'result' / 'processing_log.json').read_text())
-            self.assertEqual(log['mode'], 'cascade')
+            self.assertEqual(log['mode'], 'dadata')
             self.assertGreater(log['dadata_actual_requests'], 0)
             self.assertTrue(any('Кэш DaData' in warning for warning in log['warnings']))
             self.assertEqual(log['sources'][0]['selected_sheet'], 'Рабочий')
@@ -308,7 +308,7 @@ class WorkflowTests(unittest.TestCase):
             with patch.dict(os.environ, {'DADATA_API_KEY': ''}), patch(
                     'ou_processor.full_run.DaDataClient', side_effect=AssertionError('No API')), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
                 code = main([str(path), '--sheet', 'Рабочий', '--registry', str(root / 'missing'), '--output', str(root / 'result')])
-            self.assertEqual(code, 0)
+            self.assertEqual(code, 2)
             self.assertTrue((root / 'result' / 'processing_log.json').is_file())
             book = load_workbook(root / 'result' / 'schools.xlsx', read_only=True)
             try:
@@ -317,7 +317,7 @@ class WorkflowTests(unittest.TestCase):
             finally:
                 book.close()
 
-    def test_cli_uses_environment_token_for_cascade_without_logging_secret(self):
+    def test_cli_uses_environment_token_for_explicit_dadata_without_logging_secret(self):
         class Client:
             def __init__(self, token):
                 if token != 'synthetic-token':
@@ -332,10 +332,10 @@ class WorkflowTests(unittest.TestCase):
                     'ou_processor.full_run.DaDataClient', Client), redirect_stdout(StringIO()), redirect_stderr(StringIO()):
                 code = main([str(path), '--sheet', 'Рабочий', '--licenses', str(root / 'licenses'),
                              '--registry', str(root / 'registry'), '--cache', str(root / 'cache.json'),
-                             '--output', str(root / 'result')])
+                             '--source', 'dadata', '--output', str(root / 'result')])
             self.assertEqual(code, 0)
             log = json.loads((root / 'result' / 'processing_log.json').read_text())
-            self.assertEqual(log['mode'], 'cascade')
+            self.assertEqual(log['mode'], 'dadata')
             self.assertGreater(log['dadata_actual_requests'], 0)
             self.assertNotIn('synthetic-token', json.dumps(log))
 
@@ -352,10 +352,10 @@ class WorkflowTests(unittest.TestCase):
             result = json.loads((root / 'result' / 'result.json').read_text())
         self.assertEqual(code, 0)
         group = result['resolution']['groups'][0]
-        self.assertIsNone(group['selected'])
-        self.assertEqual(group['status'], 'ПРОВЕРИТЬ')
-        self.assertEqual(group['review_candidate']['candidate_inn'], '2222222222')
-        self.assertEqual(group['review_candidate']['source'], 'Реестр лицензий')
+        self.assertEqual(group['status'], 'АВТО')
+        self.assertTrue(group['selected']['school_id'].startswith('OU-'))
+        self.assertNotIn('candidate_inn', group['selected'])
+        self.assertEqual(group['selected']['source'], 'Реестр лицензий')
 
     def test_ui_uses_license_registry_without_dadata(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -369,16 +369,16 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(job['status'], 'done', job.get('error'))
             result = json.loads((root / 'runs' / job_id / 'result' / 'result.json').read_text())
         group = result['resolution']['groups'][0]
-        self.assertIsNone(group['selected'])
-        self.assertEqual(group['status'], 'ПРОВЕРИТЬ')
-        self.assertEqual(group['review_candidate']['candidate_inn'], '2222222222')
+        self.assertEqual(group['status'], 'АВТО')
+        self.assertTrue(group['selected']['school_id'].startswith('OU-'))
+        self.assertNotIn('candidate_inn', group['selected'])
 
     def test_real_license_snapshot_is_used_by_cli_and_ui(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             export = root / 'licenses.zip'
             xml = ('<licenses><license><regNum>Л035-1</regNum>'
-                   '<schoolName>Тестовая школа № 1</schoolName><Inn>0000000001</Inn>'
+                   '<schoolName>Тестовая школа № 1</schoolName>'
                    '<Ogrn>0000000000001</Ogrn><dateLicDoc>15.01.2026</dateLicDoc>'
                    '<statusName>Действующая</statusName>'
                    '<lawAddress>г Москва, улица Тестовая, д 1</lawAddress>'
@@ -412,13 +412,12 @@ class WorkflowTests(unittest.TestCase):
             ui_result = json.loads((root / 'ui-runs' / job_id / 'result' / 'result.json').read_text())
             for calculated in (cli_result, ui_result):
                 group = calculated['resolution']['groups'][0]
-                self.assertIsNone(group['selected'])
-                self.assertEqual(group['status'], 'ПРОВЕРИТЬ')
-                proposed = group['review_candidate']
-                self.assertEqual(proposed['candidate_inn'], '0000000001')
+                self.assertEqual(group['status'], 'АВТО')
+                proposed = group['selected']
+                self.assertNotIn('candidate_inn', proposed)
                 self.assertEqual(proposed['source'], 'Реестр лицензий')
                 self.assertEqual(proposed['education_levels'], ['Среднее общее образование'])
-                self.assertTrue(any(c['candidate_inn'] == '0000000001'
+                self.assertTrue(any(c['school_id'] == proposed['school_id']
                                     for c in calculated['resolution']['candidates']))
 
     def test_cli_missing_sheet_returns_clear_error_without_traceback(self):
