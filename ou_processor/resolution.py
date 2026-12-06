@@ -13,8 +13,8 @@ from .letters import valid_inn
 from .license_registry import SOURCE_PAGE as LICENSE_SOURCE_PAGE
 from .license_registry import current_snapshot as current_license_snapshot
 from .normalization import expanded_key, institution_type, normalize, numbers
-from .geography import address_localities, matches
-from .school_identity import candidate_key, school_name_key
+from .geography import address_localities, locality_key, matches
+from .school_identity import address_key, candidate_key, school_name_key
 from .registry import current_snapshot
 from .manual_review import confirmed_for
 
@@ -262,6 +262,10 @@ def assess(record, candidate, config=None, *, by_name=False):
         reasons.append('НЕСОВМЕСТИМЫЙ_ТИП')
     if by_name and not candidate.get('address'):
         reasons.append('НЕТ_АДРЕСА_ДЛЯ_РАЗЛИЧЕНИЯ')
+    if by_name and 'РАЗНЫЕ_АДРЕСА_ОДНОИМЁННЫХ_ОУ' in record.get('flags', []):
+        source_address = address_key(record.get('school_address_raw'))
+        if not source_address or source_address != address_key(candidate.get('address')):
+            reasons.append('АДРЕС_КОРПУСА_ТРЕБУЕТ_ПРОВЕРКИ')
 
     # Проверка правопреемства и ликвидации
     if candidate['legal_status'] not in {'ACTIVE', 'Действующее'}:
@@ -289,14 +293,14 @@ def assess(record, candidate, config=None, *, by_name=False):
                 if not actual_geo and len(localities) == 1:
                     actual_geo = next(iter(localities))
                 aliases = cfg.get('cities', {}).get(expected, {}).get('explicit_aliases', [])
-                options = {normalize(value) for value in (expected, *aliases) if value}
-                geo_matches[field] = normalize(actual_geo) in options
+                options = {locality_key(value) for value in (expected, *aliases) if value}
+                geo_matches[field] = locality_key(actual_geo) in options
             else:
                 regions = matches(candidate.get('address', ''), cfg.get('regions', {})) if not actual_geo else set()
                 if len(regions) == 1:
                     actual_geo = next(iter(regions))
                 geo_matches[field] = geography_matches(expected, actual_geo)
-            candidate[field] = actual_geo
+            candidate[field] = expected if geo_matches[field] else actual_geo
             if expected and not geo_matches[field]:
                 reasons.append(field.upper() + ('_НЕ_СОВПАЛ' if actual_geo else '_НЕ_ПОДТВЕРЖДЁН'))
         else:
@@ -617,6 +621,13 @@ def acceptance_status(selected, ranked, record, config):
     return 'ВРУЧНАЯ'
 
 
+def update_pending_group(group, candidates):
+    proposal = max((candidate for candidate in candidates if candidate['eligible']),
+                   key=lambda candidate: candidate['score'], default=None)
+    status = 'ПРОВЕРИТЬ' if proposal else 'ВРУЧНАЯ' if candidates else 'НЕ_НАЙДЕНО'
+    group.update(review_candidate=proposal, status=status, decision_reason=status)
+
+
 def resolve_source(result, source, search_candidates, config, *, on_progress=None, check_cancel=None,
                    manual_decisions=None, pending_only=False, source_available=lambda: True):
     """Один источник за проход. При перепроверке заменяем только кандидатов остатка."""
@@ -629,7 +640,6 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
     source_label = {'registry': 'Реестр лицензий', 'dadata': 'DaData'}[source]
     candidates = [c for c in previous.get('candidates', [])
                   if c['group_id'] not in reviewed or c['source'] != source_label]
-    previous_candidate_groups = {candidate['group_id'] for candidate in candidates}
     for index, group in enumerate(groups, 1):
         if check_cancel:
             check_cancel()
@@ -643,16 +653,12 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
             selected, ranked = choose(members[0], found, config, by_name=True)
             if truncated or source != 'registry':
                 selected = None
-        status = ('ПРОВЕРЕНО' if decision else 'АВТО' if selected else
-                  'ПРОВЕРИТЬ' if any(c['eligible'] for c in ranked) else
-                  'ВРУЧНАЯ' if ranked else 'НЕ_НАЙДЕНО')
-        if status == 'НЕ_НАЙДЕНО' and group_id in previous_candidate_groups:
-            status = 'ВРУЧНАЯ'
+        status = 'ПРОВЕРЕНО' if decision else 'АВТО' if selected else 'НЕ_НАЙДЕНО'
         previous_group = resolutions.get(group_id, {})
         resolutions[group_id] = {
             'group_id': group_id, 'record_ids': group['record_ids'], 'source_name': members[0]['name'],
             'selected': selected, 'status': status, 'decision_reason': status,
-            'review_candidate': next((c for c in ranked if c['eligible']), None) if not selected else None,
+            'review_candidate': None,
             'license_used': (source == 'registry' and not decision and source_available())
                             or previous_group.get('license_used', False),
             'license_truncated': truncated if source == 'registry' else previous_group.get('license_truncated', False),
@@ -667,13 +673,17 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
     deduped = {}
     for candidate in candidates:
         key = candidate['group_id'], candidate['source'], candidate['school_id'], candidate['legal_status']
-        deduped[key] = candidate
-    counts = {}
+        deduped.setdefault(key, candidate)
+    by_group = {}
     for candidate in deduped.values():
         group_id = candidate['group_id']
-        counts[group_id] = counts.get(group_id, 0) + 1
+        by_group.setdefault(group_id, []).append(candidate)
     for group_id in reviewed:
-        resolutions[group_id]['candidate_count'] = counts.get(group_id, 0)
+        group = resolutions[group_id]
+        options = by_group.get(group_id, [])
+        group['candidate_count'] = len(options)
+        if not group['selected']:
+            update_pending_group(group, options)
     result['resolution'] = {
         'license': {}, 'registry': {}, 'requests': [], 'actual_requests': 0, **previous,
         'groups': list(resolutions.values()), 'candidates': list(deduped.values()),

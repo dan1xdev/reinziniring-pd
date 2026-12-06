@@ -24,7 +24,7 @@ from .input import list_sheets, read_records
 from .manual_review import (MAX_DECISION_BYTES, apply_choice, apply_import, load_result,
                             load_store, review_rows, save_store, template_bytes)
 from .letters import valid_inn
-from .resolution import assess, convert
+from .resolution import assess, choose, convert, update_pending_group
 from .license_registry import auto_update as license_auto_update
 from .license_registry import current_snapshot as current_license_snapshot
 from .pipeline import process
@@ -357,17 +357,14 @@ class Application:
             except Exception:
                 raise UserError('Не удалось получить ответ DaData. Проверьте ключ и повторите запрос.') from None
             if result.get('identity') == 'school':
-                from .resolution import choose
                 config = json.loads((ROOT / 'config.json').read_text(encoding='utf-8'))
                 _, ranked = choose(record, [convert(s, query) for s in suggestions], config, by_name=True)
                 other = [c for c in result['resolution']['candidates']
                          if c['group_id'] != group_id or c['source'] != 'DaData']
                 result['resolution']['candidates'] = other + [dict(c, group_id=group_id) for c in ranked]
-                group['candidate_count'] = sum(c['group_id'] == group_id for c in result['resolution']['candidates'])
-                if ranked:
-                    group['status'] = 'ПРОВЕРИТЬ' if any(c['eligible'] for c in ranked) else 'ВРУЧНАЯ'
-                    group['decision_reason'] = group['status']
-                    group['review_candidate'] = next((c for c in ranked if c['eligible']), None)
+                options = [c for c in result['resolution']['candidates'] if c['group_id'] == group_id]
+                group['candidate_count'] = len(options)
+                update_pending_group(group, options)
                 return result, None
             candidates = [dict(assess(record, convert(s, query)), group_id=group_id) for s in suggestions]
             result['dadata_candidates'] = [c for c in result.get('dadata_candidates', [])

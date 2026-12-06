@@ -22,6 +22,11 @@ def address_localities(value):
     return found
 
 
+def locality_key(value):
+    match = _LOCALITY.fullmatch(text(value))
+    return normalize(match[1] if match else value)
+
+
 def matches(value, entries):
     value = " " + normalize(value) + " "
     return {name for name, aliases in entries.items()

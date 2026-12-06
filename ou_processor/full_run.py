@@ -226,14 +226,14 @@ def aggregate(result):
                 ),
             })
 
-        by_name = {}
+        people_by_name = {}
         for person in people:
             key = normalize(person["name"]).replace("ё", "е") if person["name"] else tuple(person["record_ids"])
-            entry = by_name.setdefault(key, {"name": person["name"], "files": []})
+            entry = people_by_name.setdefault(key, {"name": person["name"], "files": []})
             entry["files"].append(person["file"] or "Номер отсутствует")
         notes = []
         if any(entry["name"] and len(set(entry["files"]) - {"Номер отсутствует"}) > 1
-               for entry in by_name.values()):
+               for entry in people_by_name.values()):
             notes.append("Одно ФИО связано с разными личными делами — проверить возможных тёзок")
 
         if any(
@@ -275,9 +275,9 @@ def aggregate(result):
         schools.append({
             "school_name": candidate["candidate_name"],
             "address": address,
-            "students": "\n".join(entry["name"] or "ФИО отсутствует" for entry in by_name.values()),
-            "files": "\n".join(", ".join(entry["files"]) for entry in by_name.values()),
-            "student_count": sum(bool(entry["name"]) for entry in by_name.values()),
+            "students": "\n".join(entry["name"] or "ФИО отсутствует" for entry in people_by_name.values()),
+            "files": "\n".join(", ".join(entry["files"]) for entry in people_by_name.values()),
+            "student_count": sum(bool(entry["name"]) for entry in people_by_name.values()),
             id_field: inn,
             "ogrn": candidate.get("candidate_ogrn", ""),
             "postal_code": candidate["postal_code"],
@@ -383,7 +383,7 @@ def _manual_review_rows(result):
     rows = []
 
     for item in result.get("review", []):
-        if item.get("status") == "ПРОВЕРИТЬ":
+        if item.get("status") == "ПРОВЕРИТЬ" and result.get("identity") != "school":
             continue
         rows.append({
             "kind": "Сопоставление",
@@ -419,6 +419,7 @@ def _manual_review_rows(result):
             "kind": "Данные письма",
             "source_name": item.get("official_name", ""),
             "inn": item.get("inn", ""),
+            "school_id": item.get("school_id", ""),
             "region": "",
             "city": "",
             "status": item.get("status", "Проверить"),
@@ -557,7 +558,8 @@ def save(result, output, overrides=None):
 
     def report_table(book, name, rows, columns):
         if by_name:
-            columns = [(key, label) for key, label in columns if "ИНН" not in label]
+            columns = [("school_id", "Код учреждения") if key in {"inn", "candidate_inn"} else (key, label)
+                       for key, label in columns if key not in {"confirmed_inn", "resolved_inn"}]
         return add_table(book, name, rows, columns)
 
     book = Workbook()
@@ -575,7 +577,6 @@ def save(result, output, overrides=None):
             ("student_count", "Поступивших по ФИО"),
             ("postal_code", "Индекс"),
             ("inn", "ИНН"),
-            *(([("school_id", "Код учреждения")]) if by_name else []),
             ("source", "Источник адреса"),
             ("notes", "Примечания"),
             ("region", "Регион"),
