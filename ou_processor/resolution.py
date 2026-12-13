@@ -14,7 +14,7 @@ from .license_registry import SOURCE_PAGE as LICENSE_SOURCE_PAGE
 from .license_registry import current_snapshot as current_license_snapshot
 from .normalization import expanded_key, institution_type, normalize, numbers
 from .geography import address_localities, locality_key, matches
-from .school_identity import address_key, candidate_key, school_name_key
+from .school_identity import address_key, candidate_key, school_id, school_name_key
 from .registry import current_snapshot
 from .manual_review import confirmed_for
 
@@ -481,6 +481,9 @@ def choose(record, candidates, config=None, *, by_name=False):
     return selected, ranked
 
 
+_ACTIVE_LICENSE_STATUSES = frozenset({'действующая', 'действует', 'действующее'})
+
+
 class LicenseSearch:
     """Поиск по локальному индексу реестра лицензий Рособрнадзора."""
 
@@ -494,7 +497,25 @@ class LicenseSearch:
         self.connection = sqlite3.connect(f'file:{directory / "index.sqlite"}?mode=ro', uri=True)
         self.connection.row_factory = sqlite3.Row
         self.cache = {}
+        self.names_by_certificate = {}
         self.regions = [row[0] for row in self.connection.execute('SELECT DISTINCT region FROM licenses') if row[0]]
+
+    def current_name(self, candidate):
+        certificate = candidate.get('certificate_id')
+        address = address_key(candidate.get('address'))
+        if not certificate or not address:
+            return None
+        if certificate not in self.names_by_certificate:
+            rows = self.connection.execute(
+                'SELECT full_name, address, status FROM licenses WHERE license_number = ?', (certificate,),
+            )
+            names = defaultdict(set)
+            for name, location, status in rows:
+                if name and (status or '').strip().casefold() in _ACTIVE_LICENSE_STATUSES:
+                    names[address_key(location)].add(name)
+            self.names_by_certificate[certificate] = names
+        names = self.names_by_certificate[certificate].get(address, ())
+        return next(iter(names)) if len(names) == 1 else None
 
     def search(self, record):
         significant = meaningful(record, self.config)
@@ -527,9 +548,7 @@ class LicenseSearch:
             if duplicate in seen:
                 continue
             seen.add(duplicate)
-            active = (row['status'] or '').strip().casefold() in {
-                'действующая', 'действует', 'действующее'
-            }
+            active = (row['status'] or '').strip().casefold() in _ACTIVE_LICENSE_STATUSES
             identifiers = {} if self.by_name else {'candidate_inn': row['inn'], 'candidate_ogrn': row['ogrn']}
             address = row['address'] or ''
             branch = bool(re.search(r'\bфилиал\w*\b', normalize(row['full_name'])))
@@ -629,7 +648,7 @@ def update_pending_group(group, candidates):
 
 
 def resolve_source(result, source, search_candidates, config, *, on_progress=None, check_cancel=None,
-                   manual_decisions=None, pending_only=False, source_available=lambda: True):
+                   manual_decisions=None, pending_only=False, source_available=lambda: True, current_name=None):
     """Один источник за проход. При перепроверке заменяем только кандидатов остатка."""
     by_id = {record['record_id']: record for record in result['records']}
     previous = result.get('resolution', {})
@@ -648,6 +667,12 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
         decision = confirmed_for(members, manual_decisions or {}, by_name=True)
         if decision:
             selected, ranked, truncated = decision['candidate'], [], False
+            # Сверяем название карточки, уже выбранной оператором, по номеру лицензии и площадке.
+            if current_name and selected.get('source') == 'Реестр лицензий' and selected.get('certificate_id'):
+                official_name = current_name(selected)
+                if official_name and official_name != selected['candidate_name']:
+                    selected['candidate_name'] = official_name
+                    selected['school_id'] = school_id(selected)
         else:
             found, truncated = search_candidates(members[0], group_id)
             selected, ranked = choose(members[0], found, config, by_name=True)

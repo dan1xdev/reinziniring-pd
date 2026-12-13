@@ -12,7 +12,7 @@ import zipfile
 from openpyxl import Workbook, load_workbook
 
 from .export import add_table
-from .letters import valid_inn
+from .letters import valid_inn, version_result_overrides
 from .normalization import normalize
 from .school_identity import candidate_key, INCOMPATIBLE_REASONS
 
@@ -69,6 +69,11 @@ def load_result(path):
         if any(not group['record_ids'] or any(rid not in ids for rid in group['record_ids'])
                for group in result['resolution']['groups']):
             raise ValueError()
+        overrides = result.get('form_overrides', {})
+        if not isinstance(overrides, dict) or any(not isinstance(form, dict) for form in overrides.values()):
+            raise ValueError()
+        if overrides:
+            version_result_overrides(result)
         return result
     except (OSError, ValueError, KeyError, TypeError):
         raise ManualReviewError('Не удалось прочитать result.json указанного запуска. Выберите исходный файл результата, созданный программой.') from None

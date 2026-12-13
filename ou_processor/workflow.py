@@ -21,9 +21,20 @@ class _AvailableIndex:
         try:
             return self.index.search(record)
         except sqlite3.Error:
-            self.failed = True
-            self.warnings.append(f'Не удалось прочитать индекс {self.name}; продолжен поиск в остальных источниках.')
+            self._mark_failed()
             return [], False
+
+    def current_name(self, candidate):
+        if not self.failed:
+            try:
+                return self.index.current_name(candidate)
+            except sqlite3.Error:
+                self._mark_failed()
+        return None
+
+    def _mark_failed(self):
+        self.failed = True
+        self.warnings.append(f'Не удалось прочитать индекс {self.name}; продолжен поиск в остальных источниках.')
 
 
 def search(result, registry_path, config, *, licenses_path=None, cache=None, client=None,
@@ -107,7 +118,8 @@ def search_source(result, config, source, *, licenses_path, cache, client, on_pr
     try:
         resolve_source(result, source, lookup, config, on_progress=on_progress, check_cancel=check_cancel,
                        manual_decisions=manual_decisions, pending_only=pending_only,
-                       source_available=lambda: search_index is not None and not search_index.failed)
+                       source_available=lambda: search_index is not None and not search_index.failed,
+                       current_name=search_index.current_name if search_index else None)
     finally:
         if index is not None:
             index.connection.close()
