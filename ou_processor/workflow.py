@@ -151,6 +151,8 @@ def write_log(result, destination):
             'manual_decision': group.get('manual_decision', False),
             'manual_comment': group.get('manual_comment', ''),
             'manual_reviewed_at': group.get('manual_reviewed_at', ''),
+            **({'manual_evidence': group.get('manual_evidence', {}),
+                'recipient_code': selected.get('postal_recipient', selected).get('school_id', '')} if by_name else {}),
             'candidates': [{k: c.get(k) for k in (candidate_id_field, 'source', 'source_url', 'score', 'eligible', 'reasons')}
                            for c in candidates.get(group['group_id'], [])],
         })

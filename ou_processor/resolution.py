@@ -16,7 +16,7 @@ from .normalization import expanded_key, institution_type, normalize, numbers
 from .geography import address_localities, locality_key, matches
 from .school_identity import address_key, candidate_key, school_name_key
 from .registry import current_snapshot
-from .manual_review import confirmed_for
+from .manual_review import confirmed_for, CardIndex, migrate_legacy
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config.json"
 
@@ -640,6 +640,7 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
     source_label = {'registry': 'Реестр лицензий', 'dadata': 'DaData'}[source]
     candidates = [c for c in previous.get('candidates', [])
                   if c['group_id'] not in reviewed or c['source'] != source_label]
+    cards = CardIndex(manual_decisions or {})
     for index, group in enumerate(groups, 1):
         if check_cancel:
             check_cancel()
@@ -651,8 +652,17 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
         else:
             found, truncated = search_candidates(members[0], group_id)
             selected, ranked = choose(members[0], found, config, by_name=True)
+            ranked = [cards.resolve(c) for c in ranked]
+            if selected:
+                selected = cards.resolve(selected)
+                if selected.get('previous_card_codes'):
+                    selected = None
             if truncated or source != 'registry':
                 selected = None
+            if not truncated:
+                decision = migrate_legacy(members, ranked, manual_decisions or {})
+                if decision:
+                    selected = decision['candidate']
         status = 'ПРОВЕРЕНО' if decision else 'АВТО' if selected else 'НЕ_НАЙДЕНО'
         previous_group = resolutions.get(group_id, {})
         resolutions[group_id] = {
@@ -666,7 +676,9 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
         }
         if decision:
             resolutions[group_id].update(manual_decision=True, manual_comment=decision['comment'],
-                                         manual_reviewed_at=decision['reviewed_at'])
+                                         manual_reviewed_at=decision['reviewed_at'],
+                                         manual_evidence=decision.get('evidence', {}),
+                                         migrated_legacy=decision.get('migrated', False))
         candidates.extend({**candidate, 'group_id': group_id} for candidate in ranked)
         if on_progress:
             on_progress(index, len(groups))

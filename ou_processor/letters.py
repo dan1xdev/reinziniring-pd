@@ -4,7 +4,7 @@ import re
 import unicodedata
 
 from .normalization import normalize
-from .school_identity import candidate_key, school_name_key, INCOMPATIBLE_REASONS
+from .school_identity import candidate_key, school_name_key, INCOMPATIBLE_REASONS, postal_candidate
 
 
 LETTER_COLUMNS = [
@@ -714,12 +714,12 @@ def _prepare_one(inn, groups, students, override=None, *, by_name=False):
 
 def pending_school_groups(result):
     groups = {group['group_id']: group for group in result['resolution']['groups']}
-    selected = {gid: candidate_key(group['selected'], True) for gid, group in groups.items()
+    selected = {gid: candidate_key(postal_candidate(group['selected']), True) for gid, group in groups.items()
                 if group.get('selected')}
     confirmed_codes = set(selected.values())
     related = defaultdict(set)
     for candidate in result['resolution']['candidates']:
-        gid, code = candidate['group_id'], candidate_key(candidate, True)
+        gid, code = candidate['group_id'], candidate_key(postal_candidate(candidate), True)
         if gid not in selected and gid in groups and code in confirmed_codes and not (
                 INCOMPATIBLE_REASONS.intersection(candidate.get('reasons', []))):
             related[code].add(gid)
@@ -759,11 +759,11 @@ def prepare_letters(result, overrides=None):
         "resolution", {}
     ).get("groups", []):
 
-        selected = group.get("selected")
+        selected = postal_candidate(group.get("selected"), by_name)
 
         if selected and candidate_key(selected, by_name):
             inn = candidate_key(selected, by_name)
-            groups_by_inn[inn].append(group)
+            groups_by_inn[inn].append({**group, "selected": selected})
         else:
             unresolved.append(group)
 
@@ -874,7 +874,7 @@ def prepare_letters(result, overrides=None):
         ids = row['source_record_ids'].splitlines()
         members = [by_id[i] for i in ids if i in by_id]
         groups = [groups_by_record[i] for i in ids if i in groups_by_record]
-        selected = [g.get('selected') or g.get('review_candidate') for g in groups if g.get('selected') or g.get('review_candidate')]
+        selected = [postal_candidate(g.get('selected') or g.get('review_candidate'), by_name) for g in groups if g.get('selected') or g.get('review_candidate')]
         regions = {c.get('region') for c in selected if c.get('region')}
         ogrns = {c.get('candidate_ogrn') for c in selected if c.get('candidate_ogrn')}
         statuses = {g.get('status', '') for g in groups}
