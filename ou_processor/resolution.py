@@ -178,19 +178,47 @@ def incompatible_candidate(record, candidate, config=None):
     name = candidate.get('candidate_name') or ''
     short = candidate.get('short_name') or ''
     target = normalize(name + ' ' + short)
-    preschool = r'\b(?:детск\w*\s+сад\w*|дошкольн\w*|мбдоу|мадоу|гбдоу|гадоу|мкдоу|доу)\b'
-    if re.search(preschool, target):
-        # Смешанный тип требует отдельно согласованного исключения.
+
+    if re.search(r'профсоюз|местная общественная организация', target):
         return True
+
+    level = normalize(record.get('education_kind') or '')
+    expected_levels = {
+        'среднее общее': {'среднее общее'},
+        'основное общее': {'основное общее'},
+        'среднее профессиональное': {'среднее профессиональное'},
+        'начальное профессиональное': {'начальное профессиональное'},
+    }.get(level, set())
+    licensed_levels = {
+        normalize(value).removesuffix(' образование')
+        for value in (candidate.get('education_levels') or [])
+        if isinstance(value, str) and normalize(value)
+    }
+    program_matches = bool(expected_levels & licensed_levels)
+
+    if expected_levels and licensed_levels and not program_matches:
+        return True
+
+    preschool = re.search(
+        r'\b(?:детск\w*\s+сад\w*|дошкольн\w*|мбдоу|мадоу|гбдоу|гадоу|мкдоу|доу)\b',
+        target,
+    )
+    additional = re.search(
+        r'дополнительного образования|музыкальн|школа искусств|спортивн|художественн',
+        target,
+    )
     source_type = institution_type(record['name'], config)
     target_type = institution_type(name, config)
-    source_kind, target_kind = school_kind(record['name']), school_kind(name)
+    source_kind = school_kind(record['name'])
+    target_kind = school_kind(name)
+    school_input = source_type == 'ШКОЛА' or level in {'основное общее', 'среднее общее'}
+
+    if preschool or (school_input and additional):
+        return not program_matches
+
     return bool(
         (source_type and target_type and source_type != target_type)
         or (source_type == 'ШКОЛА' and source_kind and target_kind and source_kind != target_kind)
-        or re.search(r'профсоюз|местная общественная организация', target)
-        or (source_type == 'ШКОЛА' and re.search(
-            r'дополнительного образования|музыкальн|школа искусств|спортивн|художественн', target))
     )
 
 
@@ -240,19 +268,24 @@ def assess(record, candidate, config=None, *, by_name=False):
 
     source_type = institution_type(record['name'], cfg)
     target_type = institution_type(name, cfg)
-    if source_type and target_type and source_type != target_type:
-        reasons.append('ТИП_НЕ_СОВПАЛ')
     source_kind = school_kind(record['name'])
     target_kind = school_kind(name)
-    if source_type == 'ШКОЛА' and (target_kind == 'ДОШКОЛЬНОЕ' or
-                                   source_kind and source_kind != target_kind):
-        reasons.append('ТИП_НЕ_СОВПАЛ')
 
-    if source_type == 'ШКОЛА' and re.search(r'дополнительного образования|музыкальн|школа искусств|спортивн|художественн', normalize(name)):
-        reasons.append('ДОПОЛНИТЕЛЬНОЕ_ОБРАЗОВАНИЕ_ВМЕСТО_ШКОЛЫ')
+    if not by_name:
+        if source_type and target_type and source_type != target_type:
+            reasons.append('ТИП_НЕ_СОВПАЛ')
 
-    if re.search(r'профсоюз|местная общественная организация', normalize(name)):
-        reasons.append('ОБЩЕСТВЕННАЯ_ОРГАНИЗАЦИЯ_ВМЕСТО_УЧРЕЖДЕНИЯ')
+        if source_type == 'ШКОЛА' and (
+            target_kind == 'ДОШКОЛЬНОЕ' or source_kind and source_kind != target_kind
+        ):
+            reasons.append('ТИП_НЕ_СОВПАЛ')
+        if source_type == 'ШКОЛА' and re.search(
+            r'дополнительного образования|музыкальн|школа искусств|спортивн|художественн',
+            normalize(name),
+        ):
+            reasons.append('ДОПОЛНИТЕЛЬНОЕ_ОБРАЗОВАНИЕ_ВМЕСТО_ШКОЛЫ')
+        if re.search(r'профсоюз|местная общественная организация', normalize(name)):
+            reasons.append('ОБЩЕСТВЕННАЯ_ОРГАНИЗАЦИЯ_ВМЕСТО_УЧРЕЖДЕНИЯ')
 
     if not by_name and record.get('inn_raw') and not inn_matches(record['inn_raw'], candidate['candidate_inn']):
         reasons.append('ИНН_НЕ_СОВПАЛ')
@@ -260,6 +293,8 @@ def assess(record, candidate, config=None, *, by_name=False):
         reasons.append('НЕТ_ИНН')
     if by_name and incompatible_candidate(record, candidate, cfg):
         reasons.append('НЕСОВМЕСТИМЫЙ_ТИП')
+    if by_name and 'УРОВЕНЬ_ОБРАЗОВАНИЯ_НЕИЗВЕСТЕН' in record.get('flags', []):
+        reasons.append('УРОВЕНЬ_ОБРАЗОВАНИЯ_НЕИЗВЕСТЕН')
     if by_name and not candidate.get('address'):
         reasons.append('НЕТ_АДРЕСА_ДЛЯ_РАЗЛИЧЕНИЯ')
     if by_name and 'РАЗНЫЕ_АДРЕСА_ОДНОИМЁННЫХ_ОУ' in record.get('flags', []):
@@ -344,6 +379,11 @@ def assess(record, candidate, config=None, *, by_name=False):
                           in {school_name_key(name), school_name_key(candidate.get('short_name', ''))})
         if not record.get('city') and source_num and not distinctive:
             reasons.append('НЕТ_НАСЕЛЁННОГО_ПУНКТА_ДЛЯ_ОДНОИМЁННОЙ_ШКОЛЫ')
+    if by_name and normalized_name != normalize(record['name']) and re.search(
+        r'\b(?:детск\w*\s+сад\w*|дошкольн\w*|мбдоу|мадоу|гбдоу|гадоу|мкдоу|доу)\b',
+        normalize(combined),
+    ):
+        reasons.append('СМЕШАННОЕ_ОУ_ТРЕБУЕТ_ПОДТВЕРЖДЕНИЯ_ИДЕНТИЧНОСТИ')
     identity = exact_inn or exact_name or numbered_city or distinctive
     if not identity:
         reasons.append('НЕДОСТАТОЧНО_ПРИЗНАКОВ')
@@ -412,14 +452,25 @@ def assess(record, candidate, config=None, *, by_name=False):
     return {**candidate, 'score': score, 'reasons': sorted(set(reasons)), 'eligible': eligible}
 
 
-def choose(record, candidates, config=None, *, by_name=False):
+def choose(record, candidates, config=None, *, by_name=False, excluded=None):
     cfg = config or _DEFAULT_CONFIG
     thresholds = cfg.get("scoring", {}).get("thresholds", {
         "auto_match_min_score": 90.0,
         "candidate_margin": 15.0
     })
-    ranked = [assess(record, c, cfg, by_name=by_name) for c in candidates
-              if not by_name or not incompatible_candidate(record, c, cfg)]
+    ranked = []
+    for candidate in candidates:
+        if by_name and incompatible_candidate(record, candidate, cfg):
+            if excluded is not None:
+                excluded.append({
+                    'candidate_name': candidate.get('candidate_name') or '',
+                    'address': candidate.get('address') or '',
+                    'education_kind': record.get('education_kind') or '',
+                    'education_levels': candidate.get('education_levels') or [],
+                    'reasons': ['НЕСОВМЕСТИМЫЙ_ТИП_ИЛИ_ПРОГРАММА'],
+                })
+            continue
+        ranked.append(assess(record, candidate, cfg, by_name=by_name))
     ranked.sort(key=lambda c: (c['eligible'], c['score'], c['legal_status'] in {'ACTIVE', 'Действующее'}), reverse=True)
 
     key_for = lambda c: candidate_key(c, by_name)
@@ -640,17 +691,34 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
     source_label = {'registry': 'Реестр лицензий', 'dadata': 'DaData'}[source]
     candidates = [c for c in previous.get('candidates', [])
                   if c['group_id'] not in reviewed or c['source'] != source_label]
+
+    excluded_candidates = [
+        c for c in previous.get('excluded_candidates', [])
+        if c['group_id'] not in reviewed or c['source'] != source_label
+    ]
     for index, group in enumerate(groups, 1):
         if check_cancel:
             check_cancel()
         group_id = group['group_id']
         members = [by_id[rid] for rid in group['record_ids']]
         decision = confirmed_for(members, manual_decisions or {}, by_name=True)
+        if 'УРОВЕНЬ_ОБРАЗОВАНИЯ_НЕИЗВЕСТЕН' in members[0]['flags']:
+            decision = None
+        if decision and any(
+            incompatible_candidate(member, decision['candidate'], config)
+            for member in members
+        ):
+            decision = None
         if decision:
             selected, ranked, truncated = decision['candidate'], [], False
         else:
             found, truncated = search_candidates(members[0], group_id)
-            selected, ranked = choose(members[0], found, config, by_name=True)
+            excluded = []
+            selected, ranked = choose(members[0], found, config, by_name=True, excluded=excluded)
+            excluded_candidates.extend(
+                {**candidate, 'group_id': group_id, 'source': source_label}
+                for candidate in excluded
+            )
             if truncated or source != 'registry':
                 selected = None
         status = 'ПРОВЕРЕНО' if decision else 'АВТО' if selected else 'НЕ_НАЙДЕНО'
@@ -686,7 +754,9 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
             update_pending_group(group, options)
     result['resolution'] = {
         'license': {}, 'registry': {}, 'requests': [], 'actual_requests': 0, **previous,
-        'groups': list(resolutions.values()), 'candidates': list(deduped.values()),
+        'groups': list(resolutions.values()),
+        'candidates': list(deduped.values()),
+        'excluded_candidates': excluded_candidates,
     }
     return result
 

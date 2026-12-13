@@ -251,6 +251,17 @@ def apply_choices(result, entries, staged):
     by_name = result.get('identity') == 'school'
     for group_id, candidate, comment in staged:
         group = groups[group_id]
+        if by_name and any(
+            records[rid].get('education_kind') in {
+                'Начальное профессиональное', 'Среднее профессиональное',
+            }
+            and {'ПОДРАЗДЕЛЕНИЕ_ВУЗА', 'ВОЗМОЖНОЕ_ПОДРАЗДЕЛЕНИЕ_ВУЗА'}
+            .intersection(records[rid].get('flags', []))
+            for rid in group['record_ids']
+        ):
+            raise ManualReviewError(
+                'Сначала подтвердите площадку и почтового адресата подразделения вуза.'
+            )
         decision = {('school_id' if by_name else 'inn'): candidate_key(candidate, by_name), 'candidate': deepcopy(candidate),
                     'comment': comment, 'reviewed_at': now}
         # Группа нового запуска может иметь другой ID: храним только данные организации.

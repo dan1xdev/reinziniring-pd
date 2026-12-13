@@ -189,6 +189,10 @@ def process(records, config, *, by_name=False):
             selection, reason = "ПРОВЕРИТЬ_ОТБОР", "Один номер личного дела у разных записей"
         elif "year" in record.get("damaged_fields", []):
             selection, reason = "ПРОВЕРИТЬ_ОТБОР", "Повреждён год завершения в Excel"
+        elif by_name and kind == 'НЕИЗВЕСТНО' and name and not record['formula_fields']:
+            selection = 'ПРОВЕРИТЬ_ОТБОР'
+            reason = 'Не определён уровень образования'
+            flags.append('УРОВЕНЬ_ОБРАЗОВАНИЯ_НЕИЗВЕСТЕН')
         elif kind not in config["allowed_education"] or conflict or not name or record["formula_fields"]:
             selection, reason = "ПРОВЕРИТЬ_ОТБОР", "Не хватает данных или есть противоречие"
         else:
@@ -256,7 +260,12 @@ def group_records(records, *, by_name=False):
             if record["selection"] == "ОТОБРАНО" and address:
                 addresses[record["normalized_name"], record["region"], record["city"]].add(address)
     for record in records:
-        if record["selection"] != "ОТОБРАНО":
+        review_only = (
+            by_name
+            and record['selection'] == 'ПРОВЕРИТЬ_ОТБОР'
+            and 'УРОВЕНЬ_ОБРАЗОВАНИЯ_НЕИЗВЕСТЕН' in record['flags']
+        )
+        if record['selection'] != 'ОТОБРАНО' and not review_only:
             continue
         key = (record["normalized_name"], record["region"], record["city"])
         if by_name and len(addresses.get(key, ())) > 1:
@@ -265,7 +274,7 @@ def group_records(records, *, by_name=False):
         isolate = not record["region"] or not record["city"] or any(
             flag in record["flags"] for flag in ["КОНФЛИКТ_РЕГИОНА", "КОНФЛИКТ_ГОРОДА",
                                                 "ПОДОЗРЕНИЕ_НА_ОБРЕЗКУ", "СТАРЫЙ_ВЫПУСК"])
-        if isolate:
+        if isolate or review_only:
             key += (record["record_id"],)
         buckets[key].append(record)
     groups = []
