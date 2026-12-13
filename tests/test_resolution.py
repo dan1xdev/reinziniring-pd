@@ -49,6 +49,18 @@ class ResolutionTests(unittest.TestCase):
         self.assertEqual(result['schools'][0]['row_count'],4)
         self.assertEqual({s['file'] for s in result['students']},{'0001','0002','0003'})
 
+    def test_cache_empty_success_is_not_an_error(self):
+        class Client:
+            def suggest(self, query):
+                return []
+
+        with tempfile.TemporaryDirectory() as root:
+            cache = SearchCache(Path(root) / 'api.json', Client())
+            self.assertEqual(cache.search('Школа Москва', 'g'), [])
+            self.assertEqual(cache.requests[0]['status'], 'OK')
+            self.assertEqual(cache.requests[0]['candidate_count'], 0)
+            self.assertEqual(cache.entries['Школа Москва']['status'], 'OK')
+
     def test_cache_does_not_reuse_errors(self):
         from ou_processor.dadata import DaDataError
         class Client:
