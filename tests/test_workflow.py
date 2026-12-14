@@ -82,7 +82,7 @@ def school_review_result():
     calculated = process(records, CONFIG, by_name=True)
     calculated.update(sources=[], created_at_utc='2026-11-30T10:00:00+00:00')
     base = candidate('1111111111', 'Реестр лицензий')
-    base.update(candidate_name=name, address=address, legal_status='Действующее')
+    base.update(candidate_name=name, address=address, postal_code='119019', legal_status='Действующее')
     resolve_source(calculated, 'registry', lambda *_: ([base], False), CONFIG)
     confirmed = next(group for group in calculated['resolution']['groups'] if group['selected'])
     pending = next(group for group in calculated['resolution']['groups'] if not group['selected'])
