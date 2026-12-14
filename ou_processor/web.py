@@ -21,7 +21,7 @@ from .dadata import DaDataClient
 from .key_storage import TokenStore
 from .full_run import aggregate, save
 from .input import list_sheets, read_records
-from .manual_review import (MAX_DECISION_BYTES, apply_choice, apply_import, load_result,
+from .manual_review import (MAX_DECISION_BYTES, apply_choice, apply_import, apply_card_relation, apply_historical_choice, CardIndex, card_rows, remember_cards, load_result,
                             load_store, review_rows, save_store, template_bytes)
 from .letters import valid_inn
 from .name_forms import forms_store_path
@@ -31,6 +31,7 @@ from .license_registry import current_snapshot as current_license_snapshot
 from .pipeline import process
 from .registry import current_snapshot
 from .registry_worker import RegistryWorker
+from .school_identity import candidate_key, postal_candidate
 from .workflow import search
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -272,7 +273,8 @@ class Application:
         form_review = []
         code_field = 'school_id' if by_name else 'inn'
         for row in result.get('letters_review', []):
-            if row.get('match_status') not in {'АВТО', 'ПРОВЕРЕНО'} or row.get('name_version') == '':
+            awaiting_site = bool(row.get('awaiting_site_choice'))
+            if (not awaiting_site and row.get('match_status') not in {'АВТО', 'ПРОВЕРЕНО'}) or row.get('name_version') == '':
                 continue
             reasons = row.get('form_checks')
             if reasons is None:
@@ -284,7 +286,8 @@ class Application:
                     code_field: row[code_field],
                     'official_name': row['official_name'],
                     'suggested_genitive_name': row.get('suggested_genitive_name', row['genitive_name']),
-                    'form_checks': reasons,
+                    'form_checks': ('Сначала подтвердите площадку в ручных решениях.\n' if awaiting_site else '') + reasons,
+                    'awaiting_site_choice': awaiting_site,
                 })
                 if 'name_version' in row:
                     form_review[-1]['name_version'] = row['name_version']
@@ -299,6 +302,8 @@ class Application:
             incomplete_letters=[{'name': row['official_name'], 'groups': row['pending_groups']}
                                 for row in result.get('letters_review', []) if row.get('pending_groups')],
             form_review=form_review,
+            known_cards=result.get('known_cards', card_rows(result)) if by_name else [],
+            current_sites=sorted({g['selected']['school_id'] for g in result['resolution']['groups'] if by_name and g.get('selected')}),
             review=review_rows(result) if by_name else review_rows(result)[:200],
             selection_review=[{'name': r.get('name'), 'reason': r.get('selection_reason'),
                                'education': r.get('education_kind')} for r in result['records']
@@ -334,10 +339,19 @@ class Application:
         return self.update_review(job_id, lambda result: apply_import(result, content, self.load_manual_decisions()))
 
     def decide(self, job_id, payload):
+        if payload.get('historical_code'):
+            return self.update_review(job_id, lambda result: apply_historical_choice(
+                result, self.load_manual_decisions(), payload.get('group_id'), payload.get('historical_code'),
+                payload.get('comment', ''), payload.get('period', '')))
         return self.update_review(job_id, lambda result: apply_choice(
             result, self.load_manual_decisions(), payload.get('group_id'),
             payload.get('school_id') if result.get('identity') == 'school' else payload.get('inn'),
-            payload.get('comment', '')))
+            payload.get('comment', ''), payload.get('recipient_code'), payload.get('alias_code')))
+
+    def link_card(self, job_id, payload):
+        return self.update_review(job_id, lambda result: apply_card_relation(
+            result, self.load_manual_decisions(), payload.get('site_code'), payload.get('recipient_code'),
+            payload.get('alias_code'), payload.get('comment', '')))
 
     def confirm_form(self, job_id, payload):
         return self.update_review(job_id, lambda result: (result, None), form_confirmation=payload)
@@ -360,6 +374,8 @@ class Application:
             if result.get('identity') == 'school':
                 config = json.loads((ROOT / 'config.json').read_text(encoding='utf-8'))
                 _, ranked = choose(record, [convert(s, query) for s in suggestions], config, by_name=True)
+                cards = CardIndex(self.load_manual_decisions())
+                ranked = [cards.resolve(c) for c in ranked]
                 other = [c for c in result['resolution']['candidates']
                          if c['group_id'] != group_id or c['source'] != 'DaData']
                 result['resolution']['candidates'] = other + [dict(c, group_id=group_id) for c in ranked]
@@ -407,9 +423,12 @@ class Application:
             folder = self.storage / job_id / 'result'
             result = load_result(folder / 'result.json')
             updated, decisions = operation(result)
+            if updated.get('identity') == 'school':
+                catalog = remember_cards(updated, decisions if decisions is not None else self.load_manual_decisions())
+                save_store(self.decisions_store, catalog)
             aggregate(updated)
             # При недоступном справочнике сохраняем возможность повторить импорт.
-            if decisions is not None:
+            if decisions is not None and updated.get('identity') != 'school':
                 save_store(self.decisions_store, decisions)
             overrides = None
             if form_confirmation is not None:
@@ -456,12 +475,16 @@ class Application:
             phase = 'Ищем в DaData' if mode == 'dadata' else 'Ищем в реестре лицензий'
             self.change(job_id, phase=phase, progress=8, total=len(result['groups']))
             client = self.client_factory(token) if mode == 'dadata' else None
+            decisions = load_store(self.decisions_store)
             search(result, self.registry, config, licenses_path=self.licenses,
-                cache=self.cache, client=client, manual_decisions=load_store(self.decisions_store),
+                cache=self.cache, client=client, manual_decisions=decisions,
                 on_progress=lambda done, total: self.progress(job_id, done, total),
                 check_cancel=lambda: self.check_cancel(job_id), source=mode)
             self.check_cancel(job_id)
             self.change(job_id, phase='Собираем итоговую таблицу', progress=93)
+            catalog = remember_cards(result, decisions)
+            if catalog != decisions:
+                save_store(self.decisions_store, catalog)
             aggregate(result)
             self.check_cancel(job_id)
             save(result, directory / 'result', forms_store=self.forms_store)
@@ -591,7 +614,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {'token_configured': False, 'token_saved': False})
             except UserError as error:
                 return self.send(400, {'error': str(error)})
-        import_match = re.fullmatch(r'/api/jobs/([a-f0-9]{32})/(decisions-import|decisions|dadata|confirm-form|check-pending)', self.path)
+        import_match = re.fullmatch(r'/api/jobs/([a-f0-9]{32})/(decisions-import|decisions|dadata|confirm-form|check-pending|card-link)', self.path)
         if self.path not in {'/api/jobs', '/api/sheets'} and not import_match:
             return self.send(404, {'error': 'Не найдено.'})
         try:
@@ -608,7 +631,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise UserError('Неверные параметры запроса.')
                 handlers = {'decisions-import': self.app.import_decisions, 'decisions': self.app.decide,
                             'dadata': self.app.check_dadata, 'confirm-form': self.app.confirm_form,
-                            'check-pending': self.app.check_pending}
+                            'check-pending': self.app.check_pending, 'card-link': self.app.link_card}
                 return self.send(200, handlers[import_match[2]](import_match[1], payload))
             if self.path == '/api/sheets':
                 return self.send(200, self.app.inspect(payload))

@@ -36,3 +36,7 @@ def school_id(candidate):
 
 def candidate_key(candidate, by_name):
     return (candidate.get("school_id") or school_id(candidate)) if by_name else candidate.get("candidate_inn", "")
+
+
+def postal_candidate(candidate, by_name=True):
+    return candidate.get('postal_recipient', candidate) if by_name and candidate else candidate

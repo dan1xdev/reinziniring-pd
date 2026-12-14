@@ -25,10 +25,10 @@ from .letters import (
     LETTER_COLUMNS,
 )
 from .input import list_sheets, read_records
-from .manual_review import DEFAULT_STORE, apply_import, load_result, load_store, save_store, template_bytes
+from .manual_review import DEFAULT_STORE, apply_import, load_result, load_store, save_store, template_bytes, remember_cards
 from .name_forms import forms_store_path, load_name_forms, save_name_forms
 from .normalization import normalize
-from .school_identity import candidate_key, INCOMPATIBLE_REASONS
+from .school_identity import candidate_key, INCOMPATIBLE_REASONS, postal_candidate
 from .pipeline import process
 from .source_fill import fill_source_copies
 from .workflow import search, write_log
@@ -50,14 +50,15 @@ def aggregate(result):
         candidates_by_group[candidate["group_id"]].append(candidate)
 
     for resolution in result["resolution"]["groups"]:
-        selected = resolution["selected"]
+        site = resolution["selected"]
+        selected = postal_candidate(site, by_name)
         members = [
             records[i] for i in resolution["record_ids"]
         ]
 
         if selected:
             buckets[candidate_key(selected, by_name)].append(
-                (resolution, members)
+                ({**resolution, "selected": selected}, members)
             )
         else:
             options = sorted(
@@ -126,16 +127,24 @@ def aggregate(result):
             })
 
         for record in members:
+            if by_name:
+                record['site_school_id'] = candidate_key(site, True) if site else ''
+                record['site_name'] = site.get('candidate_name', '') if site else ''
+                record['site_address'] = site.get('address', '') if site else ''
             record['manual_comment'] = resolution.get('manual_comment', '')
             record['manual_reviewed_at'] = resolution.get('manual_reviewed_at', '')
+            if by_name:
+                evidence = resolution.get('manual_evidence') or {}
+                record['manual_basis'] = evidence.get('basis', '')
+                record['manual_source_record_id'] = evidence.get('source_record_id', '')
             record["school_id" if by_name else "resolved_inn"] = (
                 candidate_key(selected, by_name)
                 if selected else ""
             )
             record["resolution_status"] = resolution["status"]
             record["resolution_source"] = (
-                selected["source"]
-                if selected else ""
+                site["source"]
+                if site else ""
             )
 
     schools = []
@@ -802,7 +811,10 @@ def save(result, output, overrides=None, *, forms_store=None):
         [
             ("resolved_inn", "Сопоставленный ИНН"),
             *([
-                ("school_id", "Код учреждения"),
+                ("school_id", "Код получателя"),
+                ("site_school_id", "Код площадки"),
+                ("site_name", "Название площадки"),
+                ("site_address", "Адрес площадки"),
                 ("found_official_name", "Найденное полное название в именительном падеже"),
                 ("found_genitive_name", "Найденное полное название в родительном падеже"),
                 ("found_address", "Найденный адрес"),
@@ -812,6 +824,8 @@ def save(result, output, overrides=None, *, forms_store=None):
             ("resolution_source", "Источник сопоставления"),
             ('manual_comment', 'Комментарий оператора'),
             ('manual_reviewed_at', 'Дата ручного решения UTC'),
+            *([('manual_basis', 'Основание ручного решения'),
+               ('manual_source_record_id', 'Идентификатор записи источника')] if by_name else []),
             *RECORD_COLUMNS,
         ],
     )
@@ -1037,15 +1051,16 @@ def main(argv=None):
             search(result, args.registry, config, licenses_path=args.licenses,
                    cache=args.cache, client=client, on_progress=progress, manual_decisions=decisions, source=source,
                    pending_only=bool(args.result))
+        catalog = remember_cards(result, decisions)
         aggregate(result)
-        selected_codes = {candidate_key(group['selected'], result.get('identity') == 'school') for group in result['resolution']['groups']
+        selected_codes = {candidate_key(postal_candidate(group['selected'], result.get('identity') == 'school'), result.get('identity') == 'school') for group in result['resolution']['groups']
                          if group.get('selected')}
         unknown_codes = form_overrides.keys() - selected_codes
         if unknown_codes:
             parser.error('--confirm-form: код учреждения не найден: ' + ', '.join(sorted(unknown_codes)))
         save(result, args.output, overrides=form_overrides, forms_store=forms_store_path(args.decisions_store))
-        if args.import_decisions:
-            save_store(args.decisions_store, decisions)
+        if args.import_decisions or catalog != decisions:
+            save_store(args.decisions_store, catalog)
     except (OSError, ValueError, KeyError, zipfile.BadZipFile, ParseError, InvalidFileException) as error:
         print(f'Ошибка обработки: {error}', file=sys.stderr)
         return 1

@@ -41,7 +41,7 @@ def school_kind(name):
     return ''
 
 
-def incompatible_candidate(record, candidate, config=None):
+def incompatible_candidate(record, candidate, config=None, *, historical_name=False):
     name = candidate.get('candidate_name') or ''
     short = candidate.get('short_name') or ''
     target = normalize(name + ' ' + short)
@@ -74,7 +74,9 @@ def incompatible_candidate(record, candidate, config=None):
     if preschool or (school_input and additional):
         return not matches_level
 
+    general_schools = {'ШКОЛА', 'ГИМНАЗИЯ', 'ЛИЦЕЙ'}
+    renamed_school = historical_name and source_kind in general_schools and target_kind in general_schools
     return bool(
         (source_type and target_type and source_type != target_type)
-        or (source_type == 'ШКОЛА' and source_kind and target_kind and source_kind != target_kind)
+        or (source_type == 'ШКОЛА' and source_kind and target_kind and source_kind != target_kind and not renamed_school)
     )

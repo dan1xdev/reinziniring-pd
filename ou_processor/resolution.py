@@ -15,9 +15,9 @@ from .license_registry import SOURCE_PAGE as LICENSE_SOURCE_PAGE
 from .license_registry import current_snapshot as current_license_snapshot
 from .normalization import expanded_key, institution_type, normalize, numbers
 from .geography import address_localities, locality_key, matches
-from .school_identity import address_key, candidate_key, school_id, school_name_key
+from .school_identity import address_key, candidate_key, school_name_key
 from .registry import current_snapshot
-from .manual_review import confirmed_for
+from .manual_review import confirmed_for, CardIndex, migrate_legacy
 
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[1] / "config.json"
 
@@ -95,6 +95,8 @@ def convert(suggestion, query):
     row['short_name'] = (data.get('name') or {}).get('short_with_opf') or ''
     row['source'] = 'DaData'
     row['source_url'] = 'https://dadata.ru/api/suggest/party/'
+    if data.get('hid'):
+        row['source_record_id'] = data['hid']
     row['flags'] = []
     return row
 
@@ -672,6 +674,7 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
     successful = set()
     updated_candidates = []
     new_exclusions = []
+    cards = CardIndex(manual_decisions or {})
     for index, group in enumerate(groups, 1):
         if check_cancel:
             check_cancel()
@@ -685,7 +688,8 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
         if 'УРОВЕНЬ_ОБРАЗОВАНИЯ_НЕИЗВЕСТЕН' in members[0]['flags']:
             decision = None
         if decision and any(
-            incompatible_candidate(member, decision['candidate'], config)
+            incompatible_candidate(member, decision['candidate'], config,
+                                   historical_name=bool((decision.get('evidence') or {}).get('historical_period')))
             or (university_unit(member, decision['candidate']) and not unit_confirmed(decision['candidate']))
             for member in members
         ):
@@ -703,7 +707,6 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
                     decision = None
                 elif official_name and official_name != selected['candidate_name']:
                     selected['candidate_name'] = official_name
-                    selected['school_id'] = school_id(selected)
         if decision:
             ranked, truncated = [], False
         else:
@@ -733,8 +736,21 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
                 {**candidate, 'group_id': group_id, 'source': source_label}
                 for candidate in excluded
             )
+            ranked = [cards.resolve(c) for c in ranked]
+            if selected:
+                selected = cards.resolve(selected)
+                if selected.get('previous_card_codes'):
+                    selected = None
             if stale_choice or truncated or source != 'registry':
                 selected = None
+            if (not truncated and not stale_choice and not any(
+                    'УРОВЕНЬ_ОБРАЗОВАНИЯ_НЕИЗВЕСТЕН' in member['flags'] for member in members)):
+                decision = migrate_legacy(members, ranked, manual_decisions or {})
+                if decision and any(university_unit(member, decision['candidate']) and
+                                    not unit_confirmed(decision['candidate']) for member in members):
+                    decision = None
+                if decision:
+                    selected = decision['candidate']
         status = 'ПРОВЕРЕНО' if decision else 'АВТО' if selected else 'НЕ_НАЙДЕНО'
         resolutions[group_id] = {
             'group_id': group_id, 'record_ids': group['record_ids'], 'source_name': members[0]['name'],
@@ -749,7 +765,9 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
             resolutions[group_id]['stale_school_id'] = stale_choice
         if decision:
             resolutions[group_id].update(manual_decision=True, manual_comment=decision['comment'],
-                                         manual_reviewed_at=decision['reviewed_at'])
+                                         manual_reviewed_at=decision['reviewed_at'],
+                                         manual_evidence=decision.get('evidence', {}),
+                                         migrated_legacy=decision.get('migrated', False))
         successful.add(group_id)
         updated_candidates.extend({**candidate, 'group_id': group_id} for candidate in ranked)
         if on_progress:

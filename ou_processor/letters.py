@@ -5,7 +5,7 @@ import unicodedata
 
 from .name_forms import name_version, source_recipient
 from .normalization import ABBREVIATIONS, normalize
-from .school_identity import candidate_key, school_name_key, INCOMPATIBLE_REASONS
+from .school_identity import candidate_key, school_name_key, INCOMPATIBLE_REASONS, postal_candidate
 
 
 LETTER_COLUMNS = [
@@ -750,12 +750,12 @@ def _prepare_one(recipient, groups, students, override=None, *, by_name=False,
 
 def pending_school_groups(result):
     groups = {group['group_id']: group for group in result['resolution']['groups']}
-    selected = {gid: candidate_key(group['selected'], True) for gid, group in groups.items()
+    selected = {gid: candidate_key(postal_candidate(group['selected']), True) for gid, group in groups.items()
                 if group.get('selected')}
     confirmed_codes = set(selected.values())
     related = defaultdict(set)
     for candidate in result['resolution']['candidates']:
-        gid, code = candidate['group_id'], candidate_key(candidate, True)
+        gid, code = candidate['group_id'], candidate_key(postal_candidate(candidate), True)
         if gid not in selected and gid in groups and code in confirmed_codes and not (
                 INCOMPATIBLE_REASONS.intersection(candidate.get('reasons', []))):
             related[code].add(gid)
@@ -788,7 +788,8 @@ def version_result_overrides(result):
     groups = defaultdict(list)
     for group in result['resolution']['groups']:
         if group.get('selected'):
-            groups[candidate_key(group['selected'], by_name)].append(group)
+            recipient = postal_candidate(group['selected'], by_name)
+            groups[candidate_key(recipient, by_name)].append({**group, 'selected': recipient})
     for code, form in result.get('form_overrides', {}).items():
         candidates = _preferred_candidates(groups.get(code, []))
         if candidates:
@@ -808,11 +809,11 @@ def prepare_letters(result, overrides=None, *, approvals=None):
         "resolution", {}
     ).get("groups", []):
 
-        selected = group.get("selected")
+        selected = postal_candidate(group.get("selected"), by_name)
 
         if selected and candidate_key(selected, by_name):
             inn = candidate_key(selected, by_name)
-            groups_by_inn[inn].append(group)
+            groups_by_inn[inn].append({**group, "selected": selected})
         else:
             unresolved.append(group)
 
@@ -867,6 +868,11 @@ def prepare_letters(result, overrides=None, *, approvals=None):
                 f"Возможно, список поступивших неполный. Связанных групп на проверке: {len(related[inn])}.")))
         rows.append(row)
 
+    options_by_group = defaultdict(dict)
+    if by_name:
+        for option in result['resolution'].get('candidates', []):
+            options_by_group[option['group_id']][candidate_key(option, True)] = option
+
     for group in unresolved:
         members = [
             by_id[record_id]
@@ -886,9 +892,20 @@ def prepare_letters(result, overrides=None, *, approvals=None):
         ]
 
         proposal = group.get('review_candidate')
+        options = options_by_group.get(group.get('group_id'), {})
+        pending_site = None
+        if not proposal and len(options) == 1:
+            option = next(iter(options.values()))
+            if option.get('previous_card_codes'):
+                pending_site = option
+                proposal = postal_candidate(option)
         proposed_group = {**group, 'selected': proposal} if proposal else group
         row = _prepare_one(candidate_key(proposal, by_name) if proposal else '', [proposed_group], students,
-                           by_name=by_name)
+                           by_name=by_name, approvals=approvals if pending_site else None)
+        if pending_site:
+            row['awaiting_site_choice'] = True
+            row['name_form_approval'] = None
+            row['letter_fragment'] = ''
         row['status'] = 'Проверить'
         if not proposal:
             row['official_name'] = _value(group.get('source_name'))
@@ -928,7 +945,7 @@ def prepare_letters(result, overrides=None, *, approvals=None):
         ids = row['source_record_ids'].splitlines()
         members = [by_id[i] for i in ids if i in by_id]
         groups = [groups_by_record[i] for i in ids if i in groups_by_record]
-        selected = [g.get('selected') or g.get('review_candidate') for g in groups if g.get('selected') or g.get('review_candidate')]
+        selected = [postal_candidate(g.get('selected') or g.get('review_candidate'), by_name) for g in groups if g.get('selected') or g.get('review_candidate')]
         regions = {c.get('region') for c in selected if c.get('region')}
         ogrns = {c.get('candidate_ogrn') for c in selected if c.get('candidate_ogrn')}
         statuses = {g.get('status', '') for g in groups}
