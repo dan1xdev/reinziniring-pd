@@ -24,6 +24,7 @@ from .input import list_sheets, read_records
 from .manual_review import (MAX_DECISION_BYTES, apply_choice, apply_import, apply_card_relation, apply_historical_choice, CardIndex, card_rows, remember_cards, load_result,
                             load_store, review_rows, save_store, template_bytes)
 from .letters import valid_inn
+from .name_forms import forms_store_path
 from .resolution import assess, choose, convert, update_pending_group
 from .license_registry import auto_update as license_auto_update
 from .license_registry import current_snapshot as current_license_snapshot
@@ -84,6 +85,7 @@ class Application:
                  token_store=None, registry_worker=None, licenses=None, licenses_worker=None, decisions_store=None):
         self.storage, self.registry, self.cache = Path(storage), Path(registry), Path(cache)
         self.decisions_store = Path(decisions_store) if decisions_store else self.storage.parent / 'manual_decisions.json'
+        self.forms_store = forms_store_path(self.decisions_store)
         self.licenses = Path(licenses) if licenses else ROOT.parent / 'license_registry_cache'
         token = token or os.environ.get('DADATA_API_KEY', '')
         self.initial_token = token
@@ -257,7 +259,8 @@ class Application:
     def result_fields(self, job_id, result):
         by_name = result.get('identity') == 'school'
         summary = result['full_summary']
-        errors = [r['status'] for r in result['resolution']['requests'] if r['status'] != 'OK']
+        errors = [r['status'] for r in result['resolution'].get(
+            'latest_requests', result['resolution']['requests']) if r['status'] != 'OK']
         warnings = list(result.get('warnings', []))
         source_fill = result.get('source_fill', {})
         if source_fill.get('copy_count'):
@@ -267,6 +270,27 @@ class Application:
         missing = summary['Строк без данных ученика']
         if missing:
             warnings.append(f'В {missing} исходных строках нет ФИО и/или номера личного дела.')
+        form_review = []
+        code_field = 'school_id' if by_name else 'inn'
+        for row in result.get('letters_review', []):
+            awaiting_site = bool(row.get('awaiting_site_choice'))
+            if (not awaiting_site and row.get('match_status') not in {'АВТО', 'ПРОВЕРЕНО'}) or row.get('name_version') == '':
+                continue
+            reasons = row.get('form_checks')
+            if reasons is None:
+                # result.json, сохранённый до появления версий форм.
+                reasons = '\n'.join(check for check in row.get('checks', '').splitlines()
+                                    if any(word in check for word in ('Регистр', 'падеж', 'кавычки')))
+            if reasons:
+                form_review.append({
+                    code_field: row[code_field],
+                    'official_name': row['official_name'],
+                    'suggested_genitive_name': row.get('suggested_genitive_name', row['genitive_name']),
+                    'form_checks': ('Сначала подтвердите площадку в ручных решениях.\n' if awaiting_site else '') + reasons,
+                    'awaiting_site_choice': awaiting_site,
+                })
+                if 'name_version' in row:
+                    form_review[-1]['name_version'] = row['name_version']
         return dict(
             summary={'rows': summary['Входных строк'], 'schools': len(result['schools']),
                      'students': sum(school['student_count'] for school in result['schools']),
@@ -277,10 +301,7 @@ class Application:
             identity=result.get('identity', ''),
             incomplete_letters=[{'name': row['official_name'], 'groups': row['pending_groups']}
                                 for row in result.get('letters_review', []) if row.get('pending_groups')],
-            form_review=[{key: row.get(key, '') for key in ('school_id' if by_name else 'inn', 'official_name', 'genitive_name', 'checks')}
-                         for row in result.get('letters_review', [])
-                         if row.get('match_status') in {'АВТО', 'ПРОВЕРЕНО'}
-                         and any(word in row.get('checks', '') for word in ('Регистр', 'падеж', 'кавычки'))],
+            form_review=form_review,
             known_cards=result.get('known_cards', card_rows(result)) if by_name else [],
             current_sites=sorted({g['selected']['school_id'] for g in result['resolution']['groups'] if by_name and g.get('selected')}),
             review=review_rows(result) if by_name else review_rows(result)[:200],
@@ -333,24 +354,7 @@ class Application:
             payload.get('alias_code'), payload.get('comment', '')))
 
     def confirm_form(self, job_id, payload):
-        def confirm(result):
-            by_name = result.get('identity') == 'school'
-            code = payload.get('school_id' if by_name else 'inn')
-            if not isinstance(code, str) or not code or not any(
-                    group.get('selected') and candidate_key(postal_candidate(group['selected'], by_name), by_name) == code
-                    for group in result['resolution']['groups']):
-                raise UserError('Выберите подтверждённое учреждение.')
-            forms = {}
-            for field in ('official_name', 'genitive_name'):
-                value = payload.get(field)
-                if not isinstance(value, str) or not value.strip() or len(value) > 2000:
-                    raise UserError('Введите оба названия длиной до 2 000 символов.')
-                if value.count('«') != value.count('»'):
-                    raise UserError('Проверьте парность кавычек.')
-                forms[field] = value.strip()
-            result.setdefault('form_overrides', {})[code] = {**forms, 'verified': True}
-            return result, None
-        return self.update_review(job_id, confirm)
+        return self.update_review(job_id, lambda result: (result, None), form_confirmation=payload)
 
     def check_dadata(self, job_id, payload):
         def lookup(result):
@@ -407,7 +411,7 @@ class Application:
 
         return self.update_review(job_id, lookup)
 
-    def update_review(self, job_id, operation):
+    def update_review(self, job_id, operation, *, form_confirmation=None):
         with self.lock:
             job = self.jobs.get(job_id)
             if not job or job['status'] != 'done':
@@ -426,7 +430,14 @@ class Application:
             # При недоступном справочнике сохраняем возможность повторить импорт.
             if decisions is not None and updated.get('identity') != 'school':
                 save_store(self.decisions_store, decisions)
-            save(updated, folder)
+            overrides = None
+            if form_confirmation is not None:
+                code_field = 'school_id' if updated.get('identity') == 'school' else 'inn'
+                code = form_confirmation.get(code_field)
+                if not isinstance(code, str) or not code:
+                    raise UserError('Выберите подтверждённое учреждение.')
+                overrides = {code: form_confirmation}
+            save(updated, folder, overrides=overrides, forms_store=self.forms_store)
             self.publish(job_id, updated)
             return {'imported': updated['manual_import']['imported'] if decisions is not None else 0, 'job': self.snapshot(job_id)}
         except (OSError, ValueError, KeyError) as error:
@@ -476,7 +487,7 @@ class Application:
                 save_store(self.decisions_store, catalog)
             aggregate(result)
             self.check_cancel(job_id)
-            save(result, directory / 'result')
+            save(result, directory / 'result', forms_store=self.forms_store)
             self.check_cancel(job_id)
             self.publish(job_id, result)
         except JobCancelled:

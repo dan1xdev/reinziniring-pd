@@ -11,8 +11,9 @@ import zipfile
 
 from openpyxl import Workbook, load_workbook
 
+from .education_program import incompatible_candidate, university_unit, unit_confirmed
 from .export import add_table
-from .letters import valid_inn
+from .letters import valid_inn, version_result_overrides
 from .normalization import normalize, institution_type, numbers
 from .school_identity import candidate_key, INCOMPATIBLE_REASONS, school_name_key, address_key
 from .geography import address_localities, locality_key
@@ -111,6 +112,11 @@ def load_result(path):
         if any(not group['record_ids'] or any(rid not in ids for rid in group['record_ids'])
                for group in result['resolution']['groups']):
             raise ValueError()
+        overrides = result.get('form_overrides', {})
+        if not isinstance(overrides, dict) or any(not isinstance(form, dict) for form in overrides.values()):
+            raise ValueError()
+        if overrides:
+            version_result_overrides(result)
         return result
     except (OSError, ValueError, KeyError, TypeError):
         raise ManualReviewError('Не удалось прочитать result.json указанного запуска. Выберите исходный файл результата, созданный программой.') from None
@@ -324,7 +330,7 @@ class CardIndex:
                 if identifier and sig[1] and sig[2]:
                     self.sources[(variant.get('source', ''), identifier, sig[1], sig[2])].add(code)
 
-    def resolve(self, candidate):
+    def resolve(self, candidate, *, suggest_previous=True):
         sig = site_signature(candidate)
         exact = self.exact.get(sig, set()) if all(sig[:4]) else set()
         if len(exact) == 1:
@@ -346,6 +352,8 @@ class CardIndex:
                 candidate['recipient_confirmed'] = True
                 if old.get('recipient_basis'):
                     candidate['recipient_basis'] = old['recipient_basis']
+            return candidate
+        if not suggest_previous:
             return candidate
         identifier = candidate_details(candidate)['source_record_id']
         possible = set(exact)
@@ -408,10 +416,10 @@ def remember_cards(result, entries):
         candidate = group.get('selected')
         if not candidate:
             continue
-        candidate = clean_candidate(index.resolve(candidate))
+        group['selected'] = index.resolve(candidate, suggest_previous=False)
+        candidate = clean_candidate(group['selected'])
         code = candidate_key(candidate, True)
         previous = saved.get(CARD_PREFIX + code) or (_card_entry(entries, code) if code in index.cards else {})
-        group['selected'] = {**candidate, 'group_id': group['group_id']}
         decision = {**previous, 'school_id': code, 'candidate': candidate,
                     'comment': group.get('manual_comment', previous.get('comment', '')),
                     'reviewed_at': group.get('manual_reviewed_at') or previous.get('reviewed_at') or now}
@@ -442,15 +450,19 @@ def review_rows(result):
         distinct = {}
         for option in options:
             code = candidate_key(option, by_name)
+            if by_name and any(incompatible_candidate(records[rid], option) for rid in group['record_ids']):
+                continue
             if code and (not by_name or _valid_candidate(option, code, True)):
                 distinct.setdefault(code, {**clean_candidate(option), 'group_id': option['group_id']} if by_name else option)
         top = list(distinct.values())[:3]
         reasons = sorted({reason for c in top for reason in c.get('reasons', [])})
         empty_reason = 'Нет кандидатов для подтверждения' if by_name else 'Кандидаты не найдены'
+        candidate_reason = '\n'.join(reasons) or ('Нужен выбор оператора' if top else empty_reason)
+        reason = '\n'.join(filter(None, (group.get('processing_message', ''), candidate_reason)))
         rows.append({'group_id': group['group_id'], 'source_name': member.get('name', ''),
                      'region': member.get('region', ''), 'city': member.get('city', ''),
                      'status': group['status'], 'options': [dict(c, **candidate_details(c)) for c in top] if by_name else top,
-                     'reason': '\n'.join(reasons) or ('Нужен выбор оператора' if top else empty_reason),
+                     'reason': reason,
                      'candidates': '\n'.join(candidate_description(c, by_name) if by_name else f"{candidate_key(c, by_name)} | {c['candidate_name']} | {c.get('address', '')} | {c.get('score', '')} | {c.get('source', '')}" for c in top),
                      'result_id': identity})
     return rows
@@ -661,6 +673,17 @@ def apply_choices(result, entries, staged):
                 index = CardIndex(saved)
             candidate = index.resolve(candidate)
             candidate, old_code = _prepare_choice(updated, saved, candidate, comment, recipient_code, alias_code)
+        historical_name = bool(historical_period or
+                               (group.get('selected') and (group.get('manual_evidence') or {}).get('historical_period')))
+        if by_name and any(incompatible_candidate(records[rid], candidate, historical_name=historical_name)
+                           for rid in group['record_ids']):
+            raise ManualReviewError('У выбранной организации несовместимый тип или программа.')
+        if by_name and not unit_confirmed(candidate) and any(
+            university_unit(records[rid], candidate) for rid in group['record_ids']
+        ):
+            raise ManualReviewError(
+                'Сначала подтвердите площадку и почтового адресата подразделения вуза.'
+            )
         decision = {('school_id' if by_name else 'inn'): candidate_key(candidate, by_name), 'candidate': deepcopy(candidate),
                     'comment': comment, 'reviewed_at': now}
         targets = [group]
@@ -738,6 +761,8 @@ def apply_choices(result, entries, staged):
             target.update(selected=selected, status='ПРОВЕРЕНО', decision_reason='ПРОВЕРЕНО',
                           review_candidate=None, manual_decision=True,
                           manual_comment=target_decision['comment'], manual_reviewed_at=target_decision['reviewed_at'])
+            for field in ('processing_source', 'processing_error', 'unprocessed_rows', 'processing_message', 'stale_school_id'):
+                target.pop(field, None)
             if by_name:
                 target['manual_evidence'] = deepcopy(target_decision['evidence'])
             if selected not in updated['resolution']['candidates']:
