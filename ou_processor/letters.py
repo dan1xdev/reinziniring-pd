@@ -571,6 +571,8 @@ def _validated_forms(forms, version):
         formatted, _, unbalanced = _quote_details(_value(value))
         if unbalanced:
             raise ValueError('Проверьте парность кавычек.')
+        if re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]', formatted):
+            raise ValueError('Название содержит символ, который нельзя записать в Excel.')
         validated[field] = formatted
     return {**validated, 'verified': True, 'name_version': version}
 

@@ -552,6 +552,10 @@ def save(result, output, overrides=None, *, forms_store=None):
             if letter:
                 school.update(school_name=letter["official_name"],
                               genitive_name=letter["genitive_name"])
+        for student in result["students"]:
+            letter = letters.get(student["school_id"])
+            if letter:
+                student["school_name"] = letter["official_name"]
         for record in result["records"]:
             letter = letters.get(record.get("school_id"), {})
             for field in ("official_name", "genitive_name", "address", "postal_code"):

@@ -664,22 +664,32 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
             check_cancel()
         group_id = group['group_id']
         members = [by_id[rid] for rid in group['record_ids']]
+        previous_group = resolutions.get(group_id, {})
+        stale_choice = previous_group.get('stale_school_id') if pending_only else None
         decision = confirmed_for(members, manual_decisions or {}, by_name=True)
+        if decision and decision['school_id'] == stale_choice:
+            decision = None
         if decision:
-            selected, ranked, truncated = decision['candidate'], [], False
+            selected = decision['candidate']
             # Сверяем название карточки, уже выбранной оператором, по номеру лицензии и площадке.
-            if current_name and selected.get('source') == 'Реестр лицензий' and selected.get('certificate_id'):
+            if (current_name and selected.get('source') == 'Реестр лицензий'
+                    and selected.get('certificate_id') and address_key(selected.get('address'))):
                 official_name = current_name(selected)
-                if official_name and official_name != selected['candidate_name']:
+                if not official_name and source_available():
+                    # Лицензия на этой площадке отсутствует, недействительна или неоднозначна.
+                    stale_choice = decision['school_id']
+                    decision = None
+                elif official_name and official_name != selected['candidate_name']:
                     selected['candidate_name'] = official_name
                     selected['school_id'] = school_id(selected)
+        if decision:
+            ranked, truncated = [], False
         else:
             found, truncated = search_candidates(members[0], group_id)
             selected, ranked = choose(members[0], found, config, by_name=True)
-            if truncated or source != 'registry':
+            if stale_choice or truncated or source != 'registry':
                 selected = None
         status = 'ПРОВЕРЕНО' if decision else 'АВТО' if selected else 'НЕ_НАЙДЕНО'
-        previous_group = resolutions.get(group_id, {})
         resolutions[group_id] = {
             'group_id': group_id, 'record_ids': group['record_ids'], 'source_name': members[0]['name'],
             'selected': selected, 'status': status, 'decision_reason': status,
@@ -689,6 +699,8 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
             'license_truncated': truncated if source == 'registry' else previous_group.get('license_truncated', False),
             'registry_used': False, 'registry_truncated': False, 'candidate_count': len(ranked),
         }
+        if stale_choice and not decision:
+            resolutions[group_id]['stale_school_id'] = stale_choice
         if decision:
             resolutions[group_id].update(manual_decision=True, manual_comment=decision['comment'],
                                          manual_reviewed_at=decision['reviewed_at'])
