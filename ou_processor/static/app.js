@@ -233,6 +233,16 @@ function renderManualReview(items, selectionItems=[]) {
     const title = document.createElement('h4'); title.textContent = item.source_name || 'Учреждение без названия'; card.append(title);
     const meta = document.createElement('p'); meta.className = 'muted'; meta.textContent = [item.region,item.city].filter(Boolean).join(' · '); card.append(meta);
     const reason = document.createElement('p'); reason.textContent = 'Причина проверки: ' + (item.reason || 'Требуется ручное решение'); card.append(reason);
+    const sourceRows = document.createElement('ul');
+    for (const source of item.source_rows || []) {
+      const row = document.createElement('li'); row.id = 'review-row-' + source.record_id;
+      row.tabIndex = -1;
+      row.textContent = [source.record_id, source.source_file, source.source_sheet,
+        source.source_row && 'строка ' + source.source_row, source.student_name,
+        source.personal_file_number && 'дело ' + source.personal_file_number].filter(Boolean).join(' · ');
+      sourceRows.append(row);
+    }
+    card.append(sourceRows);
     const select = document.createElement('select'); select.setAttribute('aria-label','Кандидат для подтверждения');
     const placeholder = document.createElement('option'); placeholder.value=''; placeholder.textContent='Выберите кандидата'; select.append(placeholder);
     (item.options || []).slice(0,3).forEach(c => {
@@ -351,6 +361,60 @@ function renderCardLinks(currentSites) {
     finally { button.disabled=false; }
   };
 }
+function renderIncompleteLetters(letters) {
+  const section = $('incomplete-letters'); section.replaceChildren();
+  for (const letter of letters) {
+    const details = document.createElement('details'); details.className = 'notice';
+    const title = document.createElement('summary');
+    title.textContent = `${letter.name}. Возможны пропуски — ${letter.count}`;
+    details.append(title);
+    for (const source of letter.rows) {
+      const row = document.createElement('article'); row.className = 'review-card';
+      const link = document.createElement('a'); link.href = '#review-row-' + source.record_id;
+      link.textContent = [source.record_id, source.source_file, source.source_sheet,
+        source.source_row && 'строка ' + source.source_row, source.student_name,
+        source.personal_file_number && 'дело ' + source.personal_file_number].filter(Boolean).join(' · ');
+      link.onclick = () => { const target = document.getElementById('review-row-' + source.record_id);
+        if (target) { target.scrollIntoView({block:'center'}); target.focus(); } };
+      const reason = document.createElement('p'); reason.textContent = source.reason;
+      const site = document.createElement('select'); site.setAttribute('aria-label', 'Площадка исходной строки ' + source.record_id);
+      if (source.options.length > 1) site.add(new Option('Выберите площадку', ''));
+      for (const candidate of source.options) {
+        site.add(new Option(`${candidate.name} — ${candidate.address} — ${candidate.source} [${candidate.candidate_code}]`, candidate.candidate_code));
+      }
+      const basis = document.createElement('textarea'); basis.maxLength = 1000;
+      basis.placeholder = 'Основание подтверждения или отклонения связи (обязательно)';
+      basis.setAttribute('aria-label', 'Основание решения по строке ' + source.record_id);
+      const actions = document.createElement('div'); actions.className = 'review-lookups';
+      for (const [action, label] of [['confirmed', 'Включить строку в письмо'], ['rejected', 'Отклонить связь']]) {
+        const button = document.createElement('button'); button.type = 'button';
+        button.className = 'secondary'; button.textContent = label;
+        button.onclick = async () => {
+          if (!basis.value.trim()) { basis.focus(); return showError('Укажите основание решения по исходной строке.'); }
+          for (const control of section.querySelectorAll('button')) control.disabled = true;
+          showError('');
+          try {
+            const response = await request('/api/jobs/' + currentJob + '/letter-link', {
+              method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':config.csrf},
+              body:JSON.stringify({record_id:source.record_id, recipient_code:letter.recipient_code,
+                candidate_code:site.value || null, action, basis:basis.value.trim()})
+            });
+            renderResult(response.job);
+            $('manual-status').textContent = action === 'confirmed'
+              ? 'Строка включена один раз. Письмо и отчёт пересчитаны.'
+              : 'Связь отклонена с основанием. Другие варианты строки сохранены.';
+          } catch (error) {
+            showError(error.message);
+            for (const control of section.querySelectorAll('button')) control.disabled = false;
+          }
+        };
+        actions.append(button);
+      }
+      row.append(link, reason, site, basis, actions); details.append(row);
+    }
+    section.append(details);
+  }
+}
 function renderResult(job) {
   schoolIdentity = job.identity === 'school';
   knownCards = job.known_cards || [];
@@ -358,20 +422,7 @@ function renderResult(job) {
   renderForms(job.form_review || []);
   renderManualReview(job.review || [], job.selection_review || []);
   $('result').hidden = false; $('download').href = job.download;
-  const incomplete = $('incomplete-letters');
-  incomplete.replaceChildren();
-  for (const letter of job.incomplete_letters || []) {
-    const row = document.createElement('p');
-    row.className = 'notice';
-    row.textContent = `${letter.name}. Возможно, список поступивших неполный. `;
-    for (const [index, id] of letter.groups.entries()) {
-      const link = document.createElement('a');
-      link.href = '#review-' + id;
-      link.textContent = `Группа ${index + 1}`;
-      row.append(link, ' ');
-    }
-    incomplete.append(row);
-  }
+  renderIncompleteLetters(job.incomplete_letters || []);
   $('filled-downloads').replaceChildren();
   for (const source of job.filled_sources || []) {
     const link = document.createElement('a');

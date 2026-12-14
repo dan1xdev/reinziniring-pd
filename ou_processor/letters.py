@@ -3,6 +3,7 @@ from collections import defaultdict
 import re
 import unicodedata
 
+from .letter_links import pending_letter_links
 from .name_forms import name_version, source_recipient
 from .normalization import ABBREVIATIONS, normalize
 from .school_identity import candidate_key, school_name_key, INCOMPATIBLE_REASONS, postal_candidate
@@ -749,38 +750,9 @@ def _prepare_one(recipient, groups, students, override=None, *, by_name=False,
 
 
 def pending_school_groups(result):
-    groups = {group['group_id']: group for group in result['resolution']['groups']}
-    selected = {gid: candidate_key(postal_candidate(group['selected']), True) for gid, group in groups.items()
-                if group.get('selected')}
-    confirmed_codes = set(selected.values())
-    related = defaultdict(set)
-    for candidate in result['resolution']['candidates']:
-        gid, code = candidate['group_id'], candidate_key(postal_candidate(candidate), True)
-        if gid not in selected and gid in groups and code in confirmed_codes and not (
-                INCOMPATIBLE_REASONS.intersection(candidate.get('reasons', []))):
-            related[code].add(gid)
-    for pair in result.get('possible_matches', []):
-        left, right = pair['left_group'], pair['right_group']
-        for confirmed, pending in ((left, right), (right, left)):
-            if confirmed in selected and pending in groups and pending not in selected:
-                related[selected[confirmed]].add(pending)
-    # Даже если источник не вернул кандидата повторно, полное совпадение
-    # одного из вариантов названия с известной географией даёт повод проверить.
-    records = {record['record_id']: record for record in result['records']}
-    by_name = defaultdict(set)
-    for gid, code in selected.items():
-        group = groups[gid]
-        first = records[group['record_ids'][0]]
-        for name in (group['source_name'], group['selected']['candidate_name'], group['selected'].get('short_name', '')):
-            if name and first.get('region') and first.get('city'):
-                by_name[(school_name_key(name), normalize(first['region']), normalize(first['city']))].add(code)
-    for gid in groups.keys() - selected.keys():
-        group = groups[gid]
-        first = records[group['record_ids'][0]]
-        key = (school_name_key(group['source_name']), normalize(first.get('region')), normalize(first.get('city')))
-        for code in by_name.get(key, ()):
-            related[code].add(gid)
-    return related
+    # Совместимость для потребителей прежнего списка групп.
+    return {code: {link['group_id'] for link in links}
+            for code, links in pending_letter_links(result).items()}
 
 
 def version_result_overrides(result):
@@ -832,7 +804,7 @@ def prepare_letters(result, overrides=None, *, approvals=None):
         students_by_inn[inn].append(entry)
 
     rows = []
-    related = pending_school_groups(result) if by_name else {}
+    related = pending_letter_links(result) if by_name else {}
 
     for inn, groups in sorted(groups_by_inn.items()):
         row = _prepare_one(
@@ -861,11 +833,17 @@ def prepare_letters(result, overrides=None, *, approvals=None):
                 "\n" if row["checks"] else ""
             ) + "В исходных записях отсутствует ФИО"
 
+        if by_name:
+            row['student_count'] = len(member_ids)
         if related.get(inn):
-            row["status"] = "Проверить"
-            row["pending_groups"] = sorted(related[inn])
+            row["status"] = "Проверить"  # Существующее правило готовности, до согласования владельцем.
+            row['pending_rows'] = [{key: value for key, value in link.items() if key not in {'candidate', 'choices'}}
+                                   for link in related[inn]]
+            row['pending_count'] = len(row['pending_rows'])
+            row['pending_record_ids'] = "\n".join(link['record_id'] for link in row['pending_rows'])
+            row["pending_groups"] = sorted({link['group_id'] for link in row['pending_rows']})
             row["checks"] = "\n".join(filter(None, (row["checks"],
-                f"Возможно, список поступивших неполный. Связанных групп на проверке: {len(related[inn])}.")))
+                f"Возможны пропуски — {row['pending_count']}.")))
         rows.append(row)
 
     options_by_group = defaultdict(dict)

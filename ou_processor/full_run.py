@@ -581,7 +581,7 @@ def save(result, output, overrides=None, *, forms_store=None):
             for field in ("official_name", "genitive_name", "address", "postal_code"):
                 record["found_" + field] = letter.get(field, "")
         result["full_summary"]["Писем с возможным неполным списком"] = sum(
-            bool(row.get("pending_groups")) for row in result["letters_review"])
+            bool(row.get("pending_count")) for row in result["letters_ready"] + result["letters_review"])
     else:
         source_fill = fill_source_copies(result, output)
         result["source_fill"] = source_fill
@@ -652,7 +652,9 @@ def save(result, output, overrides=None, *, forms_store=None):
         book,
         "Письма",
         all_letters,
-        LETTER_COLUMNS + ([("pending_groups", "Группы с возможным неполным списком")] if by_name else []),
+        LETTER_COLUMNS + ([("pending_count", "Возможны пропуски — исходных строк"),
+                           ("pending_record_ids", "Строки с возможными пропусками"),
+                           ("pending_groups", "Группы с возможным неполным списком")] if by_name else []),
     )
 
     manual_rows = _manual_review_rows(result)
@@ -681,6 +683,34 @@ def save(result, output, overrides=None, *, forms_store=None):
         ],
     )
     if by_name:
+        source_rows = {record['record_id']: index for index, record in enumerate(result['records'], 2)}
+        links = [dict(link, recipient_name=letter['official_name'], action='На проверке', basis='')
+                 for letter in all_letters for link in letter.get('pending_rows', [])]
+        links.extend(result.get('letter_link_decisions', []))
+        link_sheet = add_table(book, 'Связи писем', links, [
+            ('record_id', 'Исходная запись'), ('recipient_code', 'Код получателя'),
+            ('recipient_name', 'Получатель'), ('source_file', 'Исходный файл'),
+            ('source_sheet', 'Исходный лист'), ('source_row', 'Строка в книге'),
+            ('options', 'Варианты площадки'),
+            ('reason', 'Причина связи'), ('action', 'Решение'), ('basis', 'Основание решения'),
+            ('reviewed_at', 'Дата решения UTC'),
+        ])
+        link_rows = {}
+        for index, link in enumerate(links, 2):
+            if link.get('action') == 'На проверке':
+                link_rows.setdefault(link['recipient_code'], index)
+            source_index = source_rows.get(link['record_id'])
+            if source_index:
+                cell = link_sheet.cell(index, 1)
+                cell.hyperlink = Hyperlink(ref=cell.coordinate, location=f"'Исходные записи'!A{source_index}")
+                cell.style = 'Hyperlink'
+        headers = {cell.value: cell.column for cell in letter_sheet[1]}
+        for index, row in enumerate(all_letters, 2):
+            if row.get('pending_count'):
+                cell = letter_sheet.cell(index, headers['Строки с возможными пропусками'])
+                cell.hyperlink = Hyperlink(ref=cell.coordinate,
+                    location=f"'Связи писем'!A{link_rows[row['school_id']]}")
+                cell.style = 'Hyperlink'
         group_rows = {item["group_id"]: index for index, item in enumerate(manual_rows, 2)
                       if item.get("group_id") and item.get("kind") == "Сопоставление"}
         for index, row in enumerate(all_letters, 2):

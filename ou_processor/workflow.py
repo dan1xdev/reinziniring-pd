@@ -211,6 +211,7 @@ def write_log(result, destination):
                                             'selection', 'selection_reason', 'flags', 'region_evidence', 'city_evidence')}
                       for r in result['records']],
         'excluded_candidates': result['resolution'].get('excluded_candidates', []),
+        'letter_link_decisions': result.get('letter_link_decisions', []),
         'manual_dadata_checks': result.get('manual_dadata_checks', []),
         'dadata_checks': result.get('dadata_checks', []),
         'dadata_requests': result['resolution']['requests'],

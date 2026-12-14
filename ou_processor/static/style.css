@@ -69,3 +69,7 @@
   .review-toolbar { align-items: stretch; flex-direction: column; }
   .review-lookups > * { flex: 1 1 100%; }
 }
+
+.review-card li, #incomplete-letters a { overflow-wrap: anywhere; }
+#card-link-form label { display: block; min-width: 0; }
+#card-link-form select { width: 100%; min-width: 0; }

@@ -478,6 +478,10 @@ def review_rows(result):
         candidate_reason = reason_text or ('Нужен выбор оператора' if top else empty_reason)
         reason = '\n'.join(filter(None, (group.get('processing_message', ''), candidate_reason)))
         rows.append({'group_id': group['group_id'], 'source_name': member.get('name', ''),
+                     'source_rows': [{key: records[rid].get(key, '') for key in
+                                      ('record_id', 'source_file', 'source_sheet', 'source_row',
+                                       'student_name', 'personal_file_number')}
+                                     for rid in dict.fromkeys(group['record_ids'])],
                      'region': member.get('region', ''), 'city': member.get('city', ''),
                      'status': group['status'], 'options': [dict(c, **candidate_details(c)) for c in top] if by_name else top,
                      'reason': reason,
