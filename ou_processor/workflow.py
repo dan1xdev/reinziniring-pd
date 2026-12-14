@@ -76,6 +76,10 @@ def search(result, registry_path, config, *, licenses_path=None, cache=None, cli
 def search_source(result, config, source, *, licenses_path, cache, client, on_progress=None,
                   check_cancel=None, manual_decisions=None, pending_only=False):
     warnings = list(result.get('warnings', [])) if pending_only else []
+    if pending_only:
+        warnings = [warning for warning in warnings
+                    if 'Не обработано групп:' not in warning
+                    and not warning.startswith('DaData выполнен не полностью:')]
     index = api = None
     if source == 'registry':
         try:
@@ -94,20 +98,24 @@ def search_source(result, config, source, *, licenses_path, cache, client, on_pr
 
     def lookup(record, group_id):
         if search_index:
-            return search_index.search(record)
+            found, truncated = search_index.search(record)
+            return found, truncated, 'ОШИБКА_ЧТЕНИЯ_РЕЕСТРА' if search_index.failed else None
         if api is None:
-            return [], False
+            return [], False, 'СНИМОК_НЕДОСТУПЕН'
         found = []
         for query in queries(record, config):
             if check_cancel:
                 check_cancel()
             found.extend(api.search(query, group_id))
-        return found, False
+            status = api.requests[-1]['status']
+            if status != 'OK':
+                return found, False, status
+        return found, False, None
 
     try:
         resolve_source(result, source, lookup, config, on_progress=on_progress, check_cancel=check_cancel,
                        manual_decisions=manual_decisions, pending_only=pending_only,
-                       source_available=lambda: search_index is not None and not search_index.failed)
+                       source_available=lambda: source != 'registry' or search_index is not None)
     finally:
         if index is not None:
             index.connection.close()
@@ -116,14 +124,28 @@ def search_source(result, config, source, *, licenses_path, cache, client, on_pr
         resolution['license'] = index.metadata
     if source == 'registry':
         result['license_unavailable'] = search_index is None or search_index.failed
+        resolution['latest_requests'] = []
+        resolution['latest_actual_requests'] = 0
     if api is not None:
         resolution['requests'].extend(api.requests)
         resolution['actual_requests'] += api.actual_requests
+        resolution['latest_requests'] = api.requests
+        resolution['latest_actual_requests'] = api.actual_requests
         if api.warning:
             warnings.append(api.warning)
         errors = sorted({request['status'] for request in api.requests if request['status'] != 'OK'})
-        if errors:
+        if errors and not any(group.get('processing_source') == 'DaData'
+                              for group in resolution['groups']):
             warnings.append('DaData выполнен не полностью: ' + ', '.join(errors))
+    processing = {}
+    for group in resolution['groups']:
+        if group.get('processing_error'):
+            key = group['processing_source'], group['processing_error']
+            groups_count, rows_count = processing.get(key, (0, 0))
+            processing[key] = groups_count + 1, rows_count + len(group.get('unprocessed_rows', []))
+    for (source_label, error), (groups_count, rows_count) in sorted(processing.items()):
+        warnings.append(f'{source_label}: {error}. Не обработано групп: {groups_count}, исходных строк: {rows_count}. '
+                        'Файлы, листы и номера строк указаны в карточках ручной проверки и журнале.')
     result['processing_mode'] = source
     result['warnings'] = list(dict.fromkeys(warnings))
     return result
@@ -139,7 +161,7 @@ def write_log(result, destination):
     groups = []
     for group in result['resolution']['groups']:
         selected = group['selected'] or {}
-        groups.append({
+        entry = {
             'group_id': group['group_id'], 'record_ids': group['record_ids'],
             'status': group['status'], 'decision_reason': group.get('decision_reason', ''),
             'school_id' if by_name else 'selected_inn': selected.get(candidate_id_field, ''),
@@ -153,7 +175,11 @@ def write_log(result, destination):
             'manual_reviewed_at': group.get('manual_reviewed_at', ''),
             'candidates': [{k: c.get(k) for k in (candidate_id_field, 'source', 'source_url', 'score', 'eligible', 'reasons')}
                            for c in candidates.get(group['group_id'], [])],
-        })
+        }
+        if group.get('processing_error'):
+            entry.update({key: group[key] for key in
+                          ('processing_source', 'processing_error', 'unprocessed_rows')})
+        groups.append(entry)
     log = {
         'created_at_utc': result.get('created_at_utc', ''),
         'finished_at_utc': datetime.now(timezone.utc).isoformat(),
