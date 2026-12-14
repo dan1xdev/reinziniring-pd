@@ -138,7 +138,8 @@ def process(records, config, *, by_name=False):
         kind, source, conflict = education_kind(record, config)
         record.update({"education_kind": kind, "education_source": source,
                        "normalized_name": normalize(name), "search_variant": expanded_key(name, config=config),
-                       "institution_type": institution_type(name, config=config), "numbers": list(numbers(name))})
+                       "institution_type": institution_type(name, config=config),
+                       "numbers": list(numbers(name, implied=by_name))})
         record.update(extract_geography(record, config))
         flags = list(record.pop("geo_flags")) + abbreviation_flags(name, config=config)
         flags.extend(record.get("input_flags", []))
@@ -281,6 +282,8 @@ def group_records(records, *, by_name=False):
             key += (record['education_kind'],)
         if isolate or review_only:
             key += (record["record_id"],)
+        if by_name and any("/" in number or "-" in number for number in record["numbers"]):
+            key += (";".join(record["numbers"]),)
         buckets[key].append(record)
     groups = []
     for key, members in sorted(buckets.items()):
@@ -293,9 +296,11 @@ def group_records(records, *, by_name=False):
         if missing:
             personal_file_status = "НОМЕРА_ЕСТЬ_ЧАСТИЧНО" if personal_files else "НЕТ_НОМЕРОВ_В_ИСТОЧНИКЕ"
         basis = "ОТДЕЛЬНАЯ_СТРОКА"
-        if len(key) == 3:
+        compound = by_name and any("/" in number or "-" in number for number in members[0]["numbers"])
+        key_length = len(key) - int(compound)
+        if key_length == 3:
             basis = "ИМЯ_РЕГИОН_ГОРОД"
-        elif len(key) == 4 and "РАЗНЫЕ_АДРЕСА_ОДНОИМЁННЫХ_ОУ" in members[0]["flags"]:
+        elif key_length == 4 and "РАЗНЫЕ_АДРЕСА_ОДНОИМЁННЫХ_ОУ" in members[0]["flags"]:
             basis = "ИМЯ_РЕГИОН_ГОРОД_АДРЕС"
         groups.append({"group_id": group_id, "name": members[0]["name"],
                        "personal_file_numbers": personal_files, "personal_file_count": len(personal_files),

@@ -15,7 +15,7 @@ from .education_program import incompatible_candidate, university_unit, unit_con
 from .export import add_table
 from .letters import valid_inn, version_result_overrides
 from .normalization import normalize, institution_type, numbers
-from .school_identity import candidate_key, INCOMPATIBLE_REASONS, school_name_key, address_key
+from .school_identity import candidate_key, INCOMPATIBLE_REASONS, school_name_key, address_key, describe_review_reasons
 from .geography import address_localities, locality_key
 
 
@@ -88,6 +88,14 @@ def manual_key(record, by_name=False):
     keys = ('name', 'region', 'city', 'education_kind', 'year', 'inn_raw',
             'school_address_raw', 'postal_code_raw')
     fields = [normalize(record.get(key, '')) for key in keys if not by_name or key != 'inn_raw']
+    if by_name:
+        compound_numbers = [number for number in numbers(record.get('name'), implied=True)
+                            if '/' in number or '-' in number]
+        if compound_numbers:
+            fields.append(compound_numbers)
+        address = address_key(record.get('school_address_raw'))
+        if '/' in address or '-' in address:
+            fields.append(address)
     return _hash(fields + [sorted(record.get('flags', []))] + (['school'] if by_name else []))
 
 
@@ -214,7 +222,9 @@ def site_signature(candidate):
     cities = address_localities(candidate.get('address', ''))
     city = next(iter(cities)) if len(cities) == 1 else locality_key(candidate.get('city', ''))
     branch = normalize(candidate.get('branch_type', ''))
-    return (school_name_key(candidate.get('candidate_name', '')),
+    name = candidate.get('candidate_name', '')
+    name_key = (school_name_key(name), numbers(name, implied=True)) if name else ''
+    return (name_key,
             normalize(candidate.get('region', '')), city, address_key(candidate.get('address', '')),
             '' if branch == 'main' else branch)
 
@@ -292,6 +302,7 @@ def historical_for(records, entries):
             for a in entry.get('source_aliases', []):
                 if (a.get('historical') and a.get('valid_from_year', '') <= year <= a.get('valid_to_year', '')
                     and normalize(a.get('candidate_name')) == normalize(r.get('name'))
+                    and numbers(a.get('candidate_name'), implied=True) == numbers(r.get('name'), implied=True)
                     and normalize(a.get('region')) == normalize(r.get('region'))
                     and locality_key(a.get('city')) == locality_key(r.get('city'))
                     and normalize(a.get('education_kind')) == normalize(r.get('education_kind'))
@@ -456,8 +467,15 @@ def review_rows(result):
                 distinct.setdefault(code, {**clean_candidate(option), 'group_id': option['group_id']} if by_name else option)
         top = list(distinct.values())[:3]
         reasons = sorted({reason for c in top for reason in c.get('reasons', [])})
+        if by_name:
+            reasons = [*group.get('review_blockers', []), *reasons]
+            if group.get('license_truncated') or group.get('registry_truncated') or group.get('dadata_truncated'):
+                reasons.insert(0, 'НЕПОЛНАЯ_ВЫДАЧА')
+            if not top:
+                reasons.extend(reason for candidate in options[:3] for reason in candidate.get('reasons', []))
+        reason_text = describe_review_reasons(reasons) if by_name else '\n'.join(reasons)
         empty_reason = 'Нет кандидатов для подтверждения' if by_name else 'Кандидаты не найдены'
-        candidate_reason = '\n'.join(reasons) or ('Нужен выбор оператора' if top else empty_reason)
+        candidate_reason = reason_text or ('Нужен выбор оператора' if top else empty_reason)
         reason = '\n'.join(filter(None, (group.get('processing_message', ''), candidate_reason)))
         rows.append({'group_id': group['group_id'], 'source_name': member.get('name', ''),
                      'region': member.get('region', ''), 'city': member.get('city', ''),
@@ -761,7 +779,7 @@ def apply_choices(result, entries, staged):
             target.update(selected=selected, status='ПРОВЕРЕНО', decision_reason='ПРОВЕРЕНО',
                           review_candidate=None, manual_decision=True,
                           manual_comment=target_decision['comment'], manual_reviewed_at=target_decision['reviewed_at'])
-            for field in ('processing_source', 'processing_error', 'unprocessed_rows', 'processing_message', 'stale_school_id'):
+            for field in ('processing_source', 'processing_error', 'unprocessed_rows', 'processing_message', 'stale_school_id', 'review_blockers'):
                 target.pop(field, None)
             if by_name:
                 target['manual_evidence'] = deepcopy(target_decision['evidence'])

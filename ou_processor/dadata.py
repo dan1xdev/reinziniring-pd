@@ -13,6 +13,9 @@ from .normalization import numbers, text
 ENDPOINT = "https://suggestions.dadata.ru/suggestions/api/4_1/rs/suggest/party"
 
 
+SUGGESTION_LIMIT = 5
+
+
 class DaDataError(Exception):
     def __init__(self, code):
         self.code = code
@@ -28,7 +31,7 @@ class DaDataClient:
         self.opener = opener
 
     def suggest(self, query):
-        payload = {"query": query, "count": 5, "type": "LEGAL"}
+        payload = {"query": query, "count": SUGGESTION_LIMIT, "type": "LEGAL"}
         request = Request(ENDPOINT, data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                           headers={"Authorization": "Token " + self.token,
                                    "Content-Type": "application/json", "Accept": "application/json"},

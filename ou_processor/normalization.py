@@ -74,8 +74,21 @@ def expanded_key(value, config=None):
     return " ".join(words)
 
 
-def numbers(value):
-    return tuple(re.findall(r"\bномер\s*(\d+[а-яa-z]?)\b", normalize(value)))
+_NUMBER_PART = r'[0-9]+(?:[а-яёa-z]|\s+[а-яёa-z](?=\s*(?:$|[»"/–—-])))?'
+_SCHOOL_NUMBER = rf"{_NUMBER_PART}(?:\s*[/\-–—]\s*(?:{_NUMBER_PART}|[а-яёa-z]))*"
+_NUMBER_PATTERN = re.compile(rf"(?:№|\b(?:номер|no\.?|n[°º]))\s*({_SCHOOL_NUMBER})(?!\w)")
+_BARE_SCHOOL_NUMBER = re.compile(
+    rf"\b(?:школа|сош|сш|оош|лицей|гимназия|колледж|техникум)\s+({_SCHOOL_NUMBER})(?!\w)"
+)
+_NUMBER_SEPARATORS = str.maketrans({"–": "-", "—": "-"})
+
+
+def numbers(value, *, implied=False):
+    raw = unicodedata.normalize("NFKC", text(value).casefold().replace("№", " номер "))
+    found = _NUMBER_PATTERN.findall(raw)
+    if not found and implied:
+        found = _BARE_SCHOOL_NUMBER.findall(raw)
+    return tuple(re.sub(r"\s+", "", number).translate(_NUMBER_SEPARATORS) for number in found)
 
 
 def institution_type(value, config=None):

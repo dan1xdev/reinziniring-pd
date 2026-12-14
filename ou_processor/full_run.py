@@ -28,7 +28,7 @@ from .input import list_sheets, read_records
 from .manual_review import DEFAULT_STORE, apply_import, load_result, load_store, save_store, template_bytes, remember_cards
 from .name_forms import forms_store_path, load_name_forms, save_name_forms
 from .normalization import normalize
-from .school_identity import candidate_key, INCOMPATIBLE_REASONS, postal_candidate
+from .school_identity import candidate_key, describe_review_reasons, INCOMPATIBLE_REASONS, postal_candidate
 from .pipeline import process
 from .source_fill import fill_source_copies
 from .workflow import search, write_log
@@ -86,6 +86,11 @@ def aggregate(result):
                 for option in (top or options[:3])
                 for reason in option["reasons"]
             })
+            if by_name:
+                reasons = [*resolution.get("review_blockers", []), *reasons]
+                if resolution.get("license_truncated") or resolution.get("registry_truncated") or resolution.get("dadata_truncated"):
+                    reasons.insert(0, "НЕПОЛНАЯ_ВЫДАЧА")
+            reason_text = describe_review_reasons(reasons) if by_name else "\n".join(reasons)
             if not options:
                 default_reason = "Кандидаты не найдены"
             elif not by_name:
@@ -113,7 +118,7 @@ def aggregate(result):
                 ),
                 "reason": "\n".join(filter(None, (
                     resolution.get("processing_message", ""),
-                    "\n".join(reasons) or default_reason,
+                    reason_text or default_reason,
                 ))),
                 "top_candidates": "\n\n".join(
                     f"{candidate_key(c, by_name)} | "

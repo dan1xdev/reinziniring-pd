@@ -17,15 +17,15 @@ import threading
 import webbrowser
 import zipfile
 
-from .dadata import DaDataClient
+from .dadata import DaDataClient, SUGGESTION_LIMIT
 from .key_storage import TokenStore
 from .full_run import aggregate, save
 from .input import list_sheets, read_records
-from .manual_review import (MAX_DECISION_BYTES, apply_choice, apply_import, apply_card_relation, apply_historical_choice, CardIndex, card_rows, remember_cards, load_result,
+from .manual_review import (MAX_DECISION_BYTES, apply_choice, apply_import, apply_card_relation, apply_historical_choice, card_rows, remember_cards, load_result,
                             load_store, review_rows, save_store, template_bytes)
 from .letters import valid_inn
 from .name_forms import forms_store_path
-from .resolution import assess, choose, convert, update_pending_group
+from .resolution import assess, convert, resolve_source
 from .license_registry import auto_update as license_auto_update
 from .license_registry import current_snapshot as current_license_snapshot
 from .pipeline import process
@@ -291,11 +291,14 @@ class Application:
                 })
                 if 'name_version' in row:
                     form_review[-1]['name_version'] = row['name_version']
+        pending_rows = {rid for group in result['resolution']['groups'] if not group.get('selected')
+                        for rid in group['record_ids']}
+        pending_rows.update(r['record_id'] for r in result['records'] if r.get('selection') == 'ПРОВЕРИТЬ_ОТБОР')
         return dict(
             summary={'rows': summary['Входных строк'], 'schools': len(result['schools']),
                      'students': sum(school['student_count'] for school in result['schools']),
                      'files': len(result['students']),
-                     'review': summary['Исходных строк на проверку'] + result['summary']['selection_review_rows'],
+                     'review': len(pending_rows),
                      'addresses': summary['Учреждений с адресом'], 'excluded': result['summary'].get('excluded_rows', 0),
                      'verified': sum(bool(g.get('manual_decision')) for g in result['resolution']['groups'])},
             identity=result.get('identity', ''),
@@ -373,15 +376,9 @@ class Application:
                 raise UserError('Не удалось получить ответ DaData. Проверьте ключ и повторите запрос.') from None
             if result.get('identity') == 'school':
                 config = json.loads((ROOT / 'config.json').read_text(encoding='utf-8'))
-                _, ranked = choose(record, [convert(s, query) for s in suggestions], config, by_name=True)
-                cards = CardIndex(self.load_manual_decisions())
-                ranked = [cards.resolve(c) for c in ranked]
-                other = [c for c in result['resolution']['candidates']
-                         if c['group_id'] != group_id or c['source'] != 'DaData']
-                result['resolution']['candidates'] = other + [dict(c, group_id=group_id) for c in ranked]
-                options = [c for c in result['resolution']['candidates'] if c['group_id'] == group_id]
-                group['candidate_count'] = len(options)
-                update_pending_group(group, options)
+                candidates = [convert(s, query) for s in suggestions]
+                resolve_source(result, 'dadata', lambda *_: (candidates, len(suggestions) >= SUGGESTION_LIMIT),
+                               config, only_group=group_id, manual_decisions=self.load_manual_decisions())
                 return result, None
             candidates = [dict(assess(record, convert(s, query)), group_id=group_id) for s in suggestions]
             result['dadata_candidates'] = [c for c in result.get('dadata_candidates', [])

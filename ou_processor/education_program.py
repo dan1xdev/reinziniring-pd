@@ -64,9 +64,7 @@ def incompatible_candidate(record, candidate, config=None, *, historical_name=Fa
         target,
     )
     source_type = institution_type(record['name'], config)
-    target_type = institution_type(name, config)
     source_kind = school_kind(record['name'])
-    target_kind = school_kind(name)
     school_input = source_type == 'ШКОЛА' or level in {'основное общее', 'среднее общее'}
 
     if university_unit(record, candidate) and not matches_level:
@@ -75,8 +73,12 @@ def incompatible_candidate(record, candidate, config=None, *, historical_name=Fa
         return not matches_level
 
     general_schools = {'ШКОЛА', 'ГИМНАЗИЯ', 'ЛИЦЕЙ'}
-    renamed_school = historical_name and source_kind in general_schools and target_kind in general_schools
-    return bool(
-        (source_type and target_type and source_type != target_type)
-        or (source_type == 'ШКОЛА' and source_kind and target_kind and source_kind != target_kind and not renamed_school)
-    )
+    for label in (name, short):
+        target_type = institution_type(label, config)
+        target_kind = school_kind(label)
+        renamed_school = historical_name and source_kind in general_schools and target_kind in general_schools
+        if source_type and target_type and source_type != target_type:
+            return True
+        if source_type == 'ШКОЛА' and source_kind and target_kind and source_kind != target_kind and not renamed_school:
+            return True
+    return False
