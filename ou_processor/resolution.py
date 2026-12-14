@@ -15,7 +15,7 @@ from .license_registry import SOURCE_PAGE as LICENSE_SOURCE_PAGE
 from .license_registry import current_snapshot as current_license_snapshot
 from .normalization import expanded_key, institution_type, normalize, numbers
 from .geography import address_localities, locality_key, matches
-from .school_identity import address_key, candidate_key, school_name_key
+from .school_identity import address_key, candidate_key, school_id, school_name_key
 from .registry import current_snapshot
 from .manual_review import confirmed_for
 
@@ -474,6 +474,9 @@ def choose(record, candidates, config=None, *, by_name=False, excluded=None):
     return selected, ranked
 
 
+_ACTIVE_LICENSE_STATUSES = frozenset({'действующая', 'действует', 'действующее'})
+
+
 class LicenseSearch:
     """Поиск по локальному индексу реестра лицензий Рособрнадзора."""
 
@@ -487,7 +490,25 @@ class LicenseSearch:
         self.connection = sqlite3.connect(f'file:{directory / "index.sqlite"}?mode=ro', uri=True)
         self.connection.row_factory = sqlite3.Row
         self.cache = {}
+        self.names_by_certificate = {}
         self.regions = [row[0] for row in self.connection.execute('SELECT DISTINCT region FROM licenses') if row[0]]
+
+    def current_name(self, candidate):
+        certificate = candidate.get('certificate_id')
+        address = address_key(candidate.get('address'))
+        if not certificate or not address:
+            return None
+        if certificate not in self.names_by_certificate:
+            rows = self.connection.execute(
+                'SELECT full_name, address, status FROM licenses WHERE license_number = ?', (certificate,),
+            )
+            names = defaultdict(set)
+            for name, location, status in rows:
+                if name and (status or '').strip().casefold() in _ACTIVE_LICENSE_STATUSES:
+                    names[address_key(location)].add(name)
+            self.names_by_certificate[certificate] = names
+        names = self.names_by_certificate[certificate].get(address, ())
+        return next(iter(names)) if len(names) == 1 else None
 
     def search(self, record):
         significant = meaningful(record, self.config)
@@ -520,9 +541,7 @@ class LicenseSearch:
             if duplicate in seen:
                 continue
             seen.add(duplicate)
-            active = (row['status'] or '').strip().casefold() in {
-                'действующая', 'действует', 'действующее'
-            }
+            active = (row['status'] or '').strip().casefold() in _ACTIVE_LICENSE_STATUSES
             identifiers = {} if self.by_name else {'candidate_inn': row['inn'], 'candidate_ogrn': row['ogrn']}
             address = row['address'] or ''
             branch = bool(re.search(r'\bфилиал\w*\b', normalize(row['full_name'])))
@@ -642,7 +661,7 @@ def with_processing_error(group, source_label, error, members):
 
 
 def resolve_source(result, source, search_candidates, config, *, on_progress=None, check_cancel=None,
-                   manual_decisions=None, pending_only=False, source_available=lambda: True):
+                   manual_decisions=None, pending_only=False, source_available=lambda: True, current_name=None):
     """Один источник за проход. Заменяем решение и кандидатов только после успешного поиска."""
     by_id = {record['record_id']: record for record in result['records']}
     previous = result.get('resolution', {})
@@ -658,7 +677,11 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
             check_cancel()
         group_id = group['group_id']
         members = [by_id[rid] for rid in group['record_ids']]
+        previous_group = resolutions.get(group_id, {})
+        stale_choice = previous_group.get('stale_school_id') if pending_only else None
         decision = confirmed_for(members, manual_decisions or {}, by_name=True)
+        if decision and decision['school_id'] == stale_choice:
+            decision = None
         if 'УРОВЕНЬ_ОБРАЗОВАНИЯ_НЕИЗВЕСТЕН' in members[0]['flags']:
             decision = None
         if decision and any(
@@ -667,10 +690,22 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
             for member in members
         ):
             decision = None
-        previous_group = resolutions.get(group_id, {})
         error = None
         if decision:
-            selected, ranked, truncated = decision['candidate'], [], False
+            selected = decision['candidate']
+            # Сверяем название карточки, уже выбранной оператором, по номеру лицензии и площадке.
+            if (current_name and selected.get('source') == 'Реестр лицензий'
+                    and selected.get('certificate_id') and address_key(selected.get('address'))):
+                official_name = current_name(selected)
+                if not official_name and source_available():
+                    # Лицензия на этой площадке отсутствует, недействительна или неоднозначна.
+                    stale_choice = decision['school_id']
+                    decision = None
+                elif official_name and official_name != selected['candidate_name']:
+                    selected['candidate_name'] = official_name
+                    selected['school_id'] = school_id(selected)
+        if decision:
+            ranked, truncated = [], False
         else:
             if not source_available():
                 found, truncated, error = [], False, 'СНИМОК_НЕДОСТУПЕН'
@@ -698,7 +733,7 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
                 {**candidate, 'group_id': group_id, 'source': source_label}
                 for candidate in excluded
             )
-            if truncated or source != 'registry':
+            if stale_choice or truncated or source != 'registry':
                 selected = None
         status = 'ПРОВЕРЕНО' if decision else 'АВТО' if selected else 'НЕ_НАЙДЕНО'
         resolutions[group_id] = {
@@ -710,6 +745,8 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
             'license_truncated': truncated if source == 'registry' else previous_group.get('license_truncated', False),
             'registry_used': False, 'registry_truncated': False, 'candidate_count': len(ranked),
         }
+        if stale_choice and not decision:
+            resolutions[group_id]['stale_school_id'] = stale_choice
         if decision:
             resolutions[group_id].update(manual_decision=True, manual_comment=decision['comment'],
                                          manual_reviewed_at=decision['reviewed_at'])

@@ -287,8 +287,9 @@ function renderForms(rows) {
   schools.onchange = () => {
     const row = rows[schools.selectedIndex];
     $('form-official').value = row.official_name;
-    $('form-genitive').value = row.genitive_name;
-    $('form-reasons').textContent = row.checks;
+    $('form-genitive').value = row.suggested_genitive_name;
+    $('form-reasons').textContent = row.form_checks;
+    $('form-genitive').placeholder = row.suggested_genitive_name ? '' : 'Введите форму вручную';
   };
   schools.onchange();
   form.onsubmit = async event => {
@@ -298,7 +299,8 @@ function renderForms(rows) {
     try {
       const response = await request('/api/jobs/' + currentJob + '/confirm-form', {
         method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':config.csrf},
-        body:JSON.stringify({[schoolIdentity ? 'school_id' : 'inn']:schools.value, official_name:$('form-official').value,
+        body:JSON.stringify({[schoolIdentity ? 'school_id' : 'inn']:schools.value,
+                             name_version:rows[schools.selectedIndex].name_version, official_name:$('form-official').value,
                              genitive_name:$('form-genitive').value})
       });
       renderResult(response.job);
@@ -358,7 +360,7 @@ function renderResult(job) {
   $('preview-caption').textContent = job.preview.length ? `Показано ${job.preview.length} из ${job.summary.schools}. Все записи — в скачиваемом Excel.` : 'Учреждения не сопоставлены. Скачайте Excel, чтобы посмотреть причины и кандидатов.';
   for (const school of job.preview) {
     const tr = document.createElement('tr');
-    for (const key of ['school_name','address','students','files']) { const td = document.createElement('td'); td.textContent = school[key] || '—'; tr.append(td); }
+    for (const key of ['school_name','genitive_name','address','students','files']) { const td = document.createElement('td'); td.textContent = school[key] || '—'; tr.append(td); }
     $('preview').append(tr);
   }
 }
