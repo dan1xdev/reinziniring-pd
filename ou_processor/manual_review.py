@@ -11,6 +11,7 @@ import zipfile
 
 from openpyxl import Workbook, load_workbook
 
+from .education_program import incompatible_candidate, university_unit, unit_confirmed
 from .export import add_table
 from .letters import valid_inn
 from .normalization import normalize
@@ -152,6 +153,8 @@ def review_rows(result):
         distinct = {}
         for option in options:
             code = candidate_key(option, by_name)
+            if by_name and any(incompatible_candidate(records[rid], option) for rid in group['record_ids']):
+                continue
             if code and (not by_name or _valid_candidate(option, code, True)):
                 distinct.setdefault(code, option)
         top = list(distinct.values())[:3]
@@ -253,13 +256,10 @@ def apply_choices(result, entries, staged):
     by_name = result.get('identity') == 'school'
     for group_id, candidate, comment in staged:
         group = groups[group_id]
-        if by_name and any(
-            records[rid].get('education_kind') in {
-                'Начальное профессиональное', 'Среднее профессиональное',
-            }
-            and {'ПОДРАЗДЕЛЕНИЕ_ВУЗА', 'ВОЗМОЖНОЕ_ПОДРАЗДЕЛЕНИЕ_ВУЗА'}
-            .intersection(records[rid].get('flags', []))
-            for rid in group['record_ids']
+        if by_name and any(incompatible_candidate(records[rid], candidate) for rid in group['record_ids']):
+            raise ManualReviewError('У выбранной организации несовместимый тип или программа.')
+        if by_name and not unit_confirmed(candidate) and any(
+            university_unit(records[rid], candidate) for rid in group['record_ids']
         ):
             raise ManualReviewError(
                 'Сначала подтвердите площадку и почтового адресата подразделения вуза.'

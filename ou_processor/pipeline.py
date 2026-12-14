@@ -254,9 +254,12 @@ def add_region_hypotheses(records):
 def group_records(records, *, by_name=False):
     buckets = defaultdict(list)
     addresses = defaultdict(set)
+    levels = defaultdict(set)
     if by_name:
         for record in records:
             address = address_key(record.get("school_address_raw"))
+            if record["selection"] == "ОТОБРАНО":
+                levels[record["normalized_name"], record["region"], record["city"]].add(record["education_kind"])
             if record["selection"] == "ОТОБРАНО" and address:
                 addresses[record["normalized_name"], record["region"], record["city"]].add(address)
     for record in records:
@@ -274,6 +277,8 @@ def group_records(records, *, by_name=False):
         isolate = not record["region"] or not record["city"] or any(
             flag in record["flags"] for flag in ["КОНФЛИКТ_РЕГИОНА", "КОНФЛИКТ_ГОРОДА",
                                                 "ПОДОЗРЕНИЕ_НА_ОБРЕЗКУ", "СТАРЫЙ_ВЫПУСК"])
+        if by_name and len(levels.get(key[:3], ())) > 1:
+            key += (record['education_kind'],)
         if isolate or review_only:
             key += (record["record_id"],)
         buckets[key].append(record)

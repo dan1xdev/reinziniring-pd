@@ -8,6 +8,7 @@ import re
 import sqlite3
 import time
 
+from .education_program import incompatible_candidate, school_kind, university_unit, unit_confirmed
 from .dadata import DaDataError, candidate_row
 from .letters import valid_inn
 from .license_registry import SOURCE_PAGE as LICENSE_SOURCE_PAGE
@@ -54,18 +55,6 @@ def school_numbers(name):
     if found:
         return tuple(sorted(set(found)))
     return tuple(sorted(set(re.findall(r'\b(?:школа|сош|лицей|гимназия|колледж|техникум)\s+(\d+)\b', normalize(name)))))
-
-
-def school_kind(name):
-    value = normalize(name)
-    if re.search(r'\bдошкольн\w*\b|\bдетск\w*\s+сад\w*\b', value):
-        return 'ДОШКОЛЬНОЕ'
-    for kind, pattern in (('ГИМНАЗИЯ', r'\bгимнази\w*\b'),
-                          ('ЛИЦЕЙ', r'\bлице\w*\b'),
-                          ('ШКОЛА', r'\b(?:школ\w*|сош|сш|оош)\b')):
-        if re.search(pattern, value):
-            return kind
-    return ''
 
 
 def meaningful(record, config=None):
@@ -172,54 +161,6 @@ def inn_matches(source, candidate):
         source.isascii() and candidate.isascii() and source.isdecimal() and candidate.isdecimal()
         and len(source) < len(candidate) and not valid_inn(source) and valid_inn(candidate)
         and source.zfill(len(candidate)) == candidate)
-
-
-def incompatible_candidate(record, candidate, config=None):
-    name = candidate.get('candidate_name') or ''
-    short = candidate.get('short_name') or ''
-    target = normalize(name + ' ' + short)
-
-    if re.search(r'профсоюз|местная общественная организация', target):
-        return True
-
-    level = normalize(record.get('education_kind') or '')
-    expected_levels = {
-        'среднее общее': {'среднее общее'},
-        'основное общее': {'основное общее'},
-        'среднее профессиональное': {'среднее профессиональное'},
-        'начальное профессиональное': {'начальное профессиональное'},
-    }.get(level, set())
-    licensed_levels = {
-        normalize(value).removesuffix(' образование')
-        for value in (candidate.get('education_levels') or [])
-        if isinstance(value, str) and normalize(value)
-    }
-    program_matches = bool(expected_levels & licensed_levels)
-
-    if expected_levels and licensed_levels and not program_matches:
-        return True
-
-    preschool = re.search(
-        r'\b(?:детск\w*\s+сад\w*|дошкольн\w*|мбдоу|мадоу|гбдоу|гадоу|мкдоу|доу)\b',
-        target,
-    )
-    additional = re.search(
-        r'дополнительного образования|музыкальн|школа искусств|спортивн|художественн',
-        target,
-    )
-    source_type = institution_type(record['name'], config)
-    target_type = institution_type(name, config)
-    source_kind = school_kind(record['name'])
-    target_kind = school_kind(name)
-    school_input = source_type == 'ШКОЛА' or level in {'основное общее', 'среднее общее'}
-
-    if preschool or (school_input and additional):
-        return not program_matches
-
-    return bool(
-        (source_type and target_type and source_type != target_type)
-        or (source_type == 'ШКОЛА' and source_kind and target_kind and source_kind != target_kind)
-    )
 
 
 def assess(record, candidate, config=None, *, by_name=False):
@@ -353,7 +294,8 @@ def assess(record, candidate, config=None, *, by_name=False):
         reasons.append('КОНФЛИКТ_РЕГИОНА')
     if 'КОНФЛИКТ_ГОРОДА' in record.get('flags', []):
         reasons.append('КОНФЛИКТ_ГОРОДА')
-    if {'ВОЗМОЖНОЕ_ПОДРАЗДЕЛЕНИЕ_ВУЗА', 'ПОДРАЗДЕЛЕНИЕ_ВУЗА'} & set(record.get('flags', [])):
+    if (university_unit(record, candidate) or
+            {'ВОЗМОЖНОЕ_ПОДРАЗДЕЛЕНИЕ_ВУЗА', 'ПОДРАЗДЕЛЕНИЕ_ВУЗА'} & set(record.get('flags', []))):
         reasons.append('ПОДРАЗДЕЛЕНИЕ_ВУЗА_ТРЕБУЕТ_ПРОВЕРКИ')
     if 'ПОДОЗРЕНИЕ_НА_ОБРЕЗКУ' in record.get('flags', []):
         reasons.append('ОБРЕЗАННОЕ_НАЗВАНИЕ')
@@ -721,6 +663,7 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
             decision = None
         if decision and any(
             incompatible_candidate(member, decision['candidate'], config)
+            or (university_unit(member, decision['candidate']) and not unit_confirmed(decision['candidate']))
             for member in members
         ):
             decision = None
