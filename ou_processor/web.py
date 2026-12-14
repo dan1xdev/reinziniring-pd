@@ -257,7 +257,8 @@ class Application:
     def result_fields(self, job_id, result):
         by_name = result.get('identity') == 'school'
         summary = result['full_summary']
-        errors = [r['status'] for r in result['resolution']['requests'] if r['status'] != 'OK']
+        errors = [r['status'] for r in result['resolution'].get(
+            'latest_requests', result['resolution']['requests']) if r['status'] != 'OK']
         warnings = list(result.get('warnings', []))
         source_fill = result.get('source_fill', {})
         if source_fill.get('copy_count'):

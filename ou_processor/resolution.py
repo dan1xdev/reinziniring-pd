@@ -621,40 +621,79 @@ def acceptance_status(selected, ranked, record, config):
     return 'ВРУЧНАЯ'
 
 
+def clear_processing_error(group):
+    for field in ('processing_source', 'processing_error', 'unprocessed_rows', 'processing_message'):
+        group.pop(field, None)
+
+
 def update_pending_group(group, candidates):
     proposal = max((candidate for candidate in candidates if candidate['eligible']),
                    key=lambda candidate: candidate['score'], default=None)
     status = 'ПРОВЕРИТЬ' if proposal else 'ВРУЧНАЯ' if candidates else 'НЕ_НАЙДЕНО'
+    clear_processing_error(group)
     group.update(review_candidate=proposal, status=status, decision_reason=status)
+
+
+def with_processing_error(group, source_label, error, members):
+    rows = [{key: record.get(key, '') for key in
+             ('record_id', 'source_file', 'source_sheet', 'source_row')}
+            for record in members]
+    locations = defaultdict(list)
+    for row in rows:
+        label = ' / '.join(str(row[key]) for key in ('source_file', 'source_sheet') if row[key])
+        locations[label or row['record_id']].append(str(row['source_row']) if row['source_row'] else row['record_id'])
+    details = '; '.join(f"{location}: {', '.join(numbers_)}" for location, numbers_ in locations.items())
+    return {**group, 'processing_source': source_label, 'processing_error': error,
+            'unprocessed_rows': rows,
+            'processing_message': f'{source_label}: {error}. Необработанные строки: {details}.'}
 
 
 def resolve_source(result, source, search_candidates, config, *, on_progress=None, check_cancel=None,
                    manual_decisions=None, pending_only=False, source_available=lambda: True):
-    """Один источник за проход. При перепроверке заменяем только кандидатов остатка."""
+    """Один источник за проход. Заменяем решение и кандидатов только после успешного поиска."""
     by_id = {record['record_id']: record for record in result['records']}
     previous = result.get('resolution', {})
     resolutions = {group['group_id']: group for group in previous.get('groups', [])}
     groups = [group for group in result['groups']
               if not pending_only or not resolutions.get(group['group_id'], {}).get('selected')]
-    reviewed = {group['group_id'] for group in groups}
     source_label = {'registry': 'Реестр лицензий', 'dadata': 'DaData'}[source]
-    candidates = [c for c in previous.get('candidates', [])
-                  if c['group_id'] not in reviewed or c['source'] != source_label]
+    successful = set()
+    updated_candidates = []
     for index, group in enumerate(groups, 1):
         if check_cancel:
             check_cancel()
         group_id = group['group_id']
         members = [by_id[rid] for rid in group['record_ids']]
         decision = confirmed_for(members, manual_decisions or {}, by_name=True)
+        previous_group = resolutions.get(group_id, {})
+        error = None
         if decision:
             selected, ranked, truncated = decision['candidate'], [], False
         else:
-            found, truncated = search_candidates(members[0], group_id)
+            if not source_available():
+                found, truncated, error = [], False, 'СНИМОК_НЕДОСТУПЕН'
+            else:
+                outcome = search_candidates(members[0], group_id)
+                found, truncated = outcome[:2]
+                error = outcome[2] if len(outcome) > 2 else None
+            if error:
+                if not previous_group:
+                    previous_group = {
+                        'group_id': group_id, 'record_ids': group['record_ids'],
+                        'source_name': members[0]['name'], 'selected': None,
+                        'status': 'НЕ_ОБРАБОТАНО', 'decision_reason': error,
+                        'review_candidate': None, 'license_used': False,
+                        'license_truncated': False, 'registry_used': False,
+                        'registry_truncated': False, 'candidate_count': 0,
+                    }
+                resolutions[group_id] = with_processing_error(previous_group, source_label, error, members)
+                if on_progress:
+                    on_progress(index, len(groups))
+                continue
             selected, ranked = choose(members[0], found, config, by_name=True)
             if truncated or source != 'registry':
                 selected = None
         status = 'ПРОВЕРЕНО' if decision else 'АВТО' if selected else 'НЕ_НАЙДЕНО'
-        previous_group = resolutions.get(group_id, {})
         resolutions[group_id] = {
             'group_id': group_id, 'record_ids': group['record_ids'], 'source_name': members[0]['name'],
             'selected': selected, 'status': status, 'decision_reason': status,
@@ -667,9 +706,13 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
         if decision:
             resolutions[group_id].update(manual_decision=True, manual_comment=decision['comment'],
                                          manual_reviewed_at=decision['reviewed_at'])
-        candidates.extend({**candidate, 'group_id': group_id} for candidate in ranked)
+        successful.add(group_id)
+        updated_candidates.extend({**candidate, 'group_id': group_id} for candidate in ranked)
         if on_progress:
             on_progress(index, len(groups))
+    candidates = [candidate for candidate in previous.get('candidates', [])
+                  if candidate['group_id'] not in successful or candidate['source'] != source_label]
+    candidates.extend(updated_candidates)
     deduped = {}
     for candidate in candidates:
         key = candidate['group_id'], candidate['source'], candidate['school_id'], candidate['legal_status']
@@ -678,7 +721,7 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
     for candidate in deduped.values():
         group_id = candidate['group_id']
         by_group.setdefault(group_id, []).append(candidate)
-    for group_id in reviewed:
+    for group_id in successful:
         group = resolutions[group_id]
         options = by_group.get(group_id, [])
         group['candidate_count'] = len(options)
