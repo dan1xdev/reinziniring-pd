@@ -11,6 +11,7 @@ import zipfile
 
 from openpyxl import Workbook, load_workbook
 
+from .education_program import incompatible_candidate, university_unit, unit_confirmed
 from .export import add_table
 from .letters import valid_inn, version_result_overrides
 from .normalization import normalize
@@ -157,15 +158,19 @@ def review_rows(result):
         distinct = {}
         for option in options:
             code = candidate_key(option, by_name)
+            if by_name and any(incompatible_candidate(records[rid], option) for rid in group['record_ids']):
+                continue
             if code and (not by_name or _valid_candidate(option, code, True)):
                 distinct.setdefault(code, option)
         top = list(distinct.values())[:3]
         reasons = sorted({reason for c in top for reason in c.get('reasons', [])})
         empty_reason = 'Нет кандидатов для подтверждения' if by_name else 'Кандидаты не найдены'
+        candidate_reason = '\n'.join(reasons) or ('Нужен выбор оператора' if top else empty_reason)
+        reason = '\n'.join(filter(None, (group.get('processing_message', ''), candidate_reason)))
         rows.append({'group_id': group['group_id'], 'source_name': member.get('name', ''),
                      'region': member.get('region', ''), 'city': member.get('city', ''),
                      'status': group['status'], 'options': top,
-                     'reason': '\n'.join(reasons) or ('Нужен выбор оператора' if top else empty_reason),
+                     'reason': reason,
                      'candidates': '\n'.join(f"{candidate_key(c, by_name)} | {c['candidate_name']} | {c.get('address', '')} | {c.get('score', '')} | {c.get('source', '')}" for c in top),
                      'result_id': identity})
     return rows
@@ -256,6 +261,14 @@ def apply_choices(result, entries, staged):
     by_name = result.get('identity') == 'school'
     for group_id, candidate, comment in staged:
         group = groups[group_id]
+        if by_name and any(incompatible_candidate(records[rid], candidate) for rid in group['record_ids']):
+            raise ManualReviewError('У выбранной организации несовместимый тип или программа.')
+        if by_name and not unit_confirmed(candidate) and any(
+            university_unit(records[rid], candidate) for rid in group['record_ids']
+        ):
+            raise ManualReviewError(
+                'Сначала подтвердите площадку и почтового адресата подразделения вуза.'
+            )
         decision = {('school_id' if by_name else 'inn'): candidate_key(candidate, by_name), 'candidate': deepcopy(candidate),
                     'comment': comment, 'reviewed_at': now}
         # Группа нового запуска может иметь другой ID: храним только данные организации.
@@ -265,6 +278,8 @@ def apply_choices(result, entries, staged):
         group.update(selected=deepcopy(candidate), status='ПРОВЕРЕНО', decision_reason='ПРОВЕРЕНО',
                      review_candidate=None, manual_decision=True,
                      manual_comment=comment, manual_reviewed_at=now)
+        for field in ('processing_source', 'processing_error', 'unprocessed_rows', 'processing_message'):
+            group.pop(field, None)
         if candidate not in updated['resolution']['candidates']:
             updated['resolution']['candidates'].append(deepcopy(candidate))
     updated['manual_import'] = {'imported': len(staged), 'reviewed_at': now}

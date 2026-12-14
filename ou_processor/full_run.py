@@ -110,7 +110,10 @@ def aggregate(result):
                         if r["personal_file_number"]
                     )
                 ),
-                "reason": "\n".join(reasons) or default_reason,
+                "reason": "\n".join(filter(None, (
+                    resolution.get("processing_message", ""),
+                    "\n".join(reasons) or default_reason,
+                ))),
                 "top_candidates": "\n\n".join(
                     f"{candidate_key(c, by_name)} | "
                     f"{c['candidate_name']} | "
@@ -360,7 +363,7 @@ def aggregate(result):
             bool(group.get("license_used")) for group in groups
         ),
         "Запросов DaData в этом запуске":
-            result["resolution"]["actual_requests"],
+            result["resolution"].get("latest_actual_requests", result["resolution"]["actual_requests"]),
         "Успешных уникальных запросов с учётом кэша": len({
             row["query"]
             for row in result["resolution"]["requests"]
@@ -368,7 +371,7 @@ def aggregate(result):
         }),
         "Ошибка или пропуск запроса": sum(
             row["status"] != "OK"
-            for row in result["resolution"]["requests"]
+            for row in result["resolution"].get("latest_requests", result["resolution"]["requests"])
         ),
         "Строк без данных ученика": sum(
             not row.get("student_name", "")
@@ -466,8 +469,9 @@ def _manual_review_rows(result):
 def _extend_task6_summary(result, source_fill):
     summary = result.setdefault("full_summary", {})
     requests = result.get("resolution", {}).get("requests", [])
+    latest_requests = result.get("resolution", {}).get("latest_requests", requests)
     groups = result.get("resolution", {}).get("groups", [])
-    request_statuses = Counter(row.get("status", "НЕИЗВЕСТНО") for row in requests)
+    request_statuses = Counter(row.get("status", "НЕИЗВЕСТНО") for row in latest_requests)
     group_statuses = Counter(row.get("status", "НЕИЗВЕСТНО") for row in groups)
     selection_statuses = Counter(
         row.get("selection", "НЕИЗВЕСТНО") for row in result.get("records", [])
@@ -515,7 +519,9 @@ def _extend_task6_summary(result, source_fill):
 
     summary["DaData — записей запросов"] = len(requests)
     summary["DaData — успешных запросов"] = request_statuses.get("OK", 0)
-    summary["DaData — не найдено"] = request_statuses.get("НЕ_НАЙДЕНО", 0)
+    summary["DaData — не найдено"] = sum(
+        row.get("status") == "OK" and row.get("candidate_count") == 0 for row in latest_requests
+    )
     summary["DaData — ошибок и пропусков"] = sum(
         count for status, count in request_statuses.items()
         if status not in {"OK", "НЕ_НАЙДЕНО"}
