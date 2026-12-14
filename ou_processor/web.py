@@ -24,6 +24,7 @@ from .input import list_sheets, read_records
 from .manual_review import (MAX_DECISION_BYTES, apply_choice, apply_import, apply_card_relation, apply_historical_choice, card_rows, remember_cards, load_result,
                             load_store, review_rows, save_store, template_bytes)
 from .letters import valid_inn
+from .letter_links import apply_letter_link
 from .name_forms import forms_store_path
 from .resolution import assess, convert, resolve_source
 from .license_registry import auto_update as license_auto_update
@@ -302,8 +303,10 @@ class Application:
                      'addresses': summary['Учреждений с адресом'], 'excluded': result['summary'].get('excluded_rows', 0),
                      'verified': sum(bool(g.get('manual_decision')) for g in result['resolution']['groups'])},
             identity=result.get('identity', ''),
-            incomplete_letters=[{'name': row['official_name'], 'groups': row['pending_groups']}
-                                for row in result.get('letters_review', []) if row.get('pending_groups')],
+            incomplete_letters=[{'name': row['official_name'], 'recipient_code': row['school_id'],
+                                 'count': row['pending_count'], 'rows': row['pending_rows']}
+                                for row in result.get('letters_ready', []) + result.get('letters_review', [])
+                                if row.get('pending_count')],
             form_review=form_review,
             known_cards=result.get('known_cards', card_rows(result)) if by_name else [],
             current_sites=sorted({g['selected']['school_id'] for g in result['resolution']['groups'] if by_name and g.get('selected')}),
@@ -358,6 +361,11 @@ class Application:
 
     def confirm_form(self, job_id, payload):
         return self.update_review(job_id, lambda result: (result, None), form_confirmation=payload)
+
+    def decide_letter_link(self, job_id, payload):
+        return self.update_review(job_id, lambda result: apply_letter_link(
+            result, self.load_manual_decisions(), payload.get('record_id'), payload.get('recipient_code'),
+            payload.get('action'), payload.get('basis'), payload.get('candidate_code')))
 
     def check_dadata(self, job_id, payload):
         def lookup(result):
@@ -611,7 +619,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(200, {'token_configured': False, 'token_saved': False})
             except UserError as error:
                 return self.send(400, {'error': str(error)})
-        import_match = re.fullmatch(r'/api/jobs/([a-f0-9]{32})/(decisions-import|decisions|dadata|confirm-form|check-pending|card-link)', self.path)
+        import_match = re.fullmatch(r'/api/jobs/([a-f0-9]{32})/(decisions-import|decisions|dadata|confirm-form|check-pending|card-link|letter-link)', self.path)
         if self.path not in {'/api/jobs', '/api/sheets'} and not import_match:
             return self.send(404, {'error': 'Не найдено.'})
         try:
@@ -628,7 +636,8 @@ class Handler(BaseHTTPRequestHandler):
                     raise UserError('Неверные параметры запроса.')
                 handlers = {'decisions-import': self.app.import_decisions, 'decisions': self.app.decide,
                             'dadata': self.app.check_dadata, 'confirm-form': self.app.confirm_form,
-                            'check-pending': self.app.check_pending, 'card-link': self.app.link_card}
+                            'check-pending': self.app.check_pending, 'card-link': self.app.link_card,
+                            'letter-link': self.app.decide_letter_link}
                 return self.send(200, handlers[import_match[2]](import_match[1], payload))
             if self.path == '/api/sheets':
                 return self.send(200, self.app.inspect(payload))
