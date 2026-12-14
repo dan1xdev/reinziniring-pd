@@ -9,7 +9,7 @@ import sqlite3
 import time
 
 from .dadata import DaDataError, candidate_row
-from .letters import valid_inn
+from .letters import postal_details, valid_inn
 from .license_registry import SOURCE_PAGE as LICENSE_SOURCE_PAGE
 from .license_registry import current_snapshot as current_license_snapshot
 from .normalization import expanded_key, institution_type, normalize, numbers
@@ -50,10 +50,29 @@ def terms(name, config=None):
 
 
 def school_numbers(name):
-    found = numbers(name)
-    if found:
-        return tuple(sorted(set(found)))
-    return tuple(sorted(set(re.findall(r'\b(?:школа|сош|лицей|гимназия|колледж|техникум)\s+(\d+)\b', normalize(name)))))
+    return tuple(sorted(set(numbers(name, implied=True))))
+
+
+def name_variants(name, config):
+    """Именные части сравниваются целиком, включая номер и уточнения."""
+    values = [name]
+    quoted = re.fullmatch(r'[^«»"]*[«"]([^«»"]+)[»"]\s*[.,]?', name.strip())
+    if quoted:
+        values.append(quoted[1])
+    result = set()
+    for value in values:
+        key = school_name_key(value, config)
+        if not key:
+            continue
+        key = re.sub(r'\bномер\s+(?=[0-9])', '', key)
+        key = re.sub(r'\bсредняя школа\b', 'школа', key)
+        form = (key, school_numbers(value))
+        result.add(form)
+        core = re.sub(r'^.*?\b(?:общеобразовательное учреждение|образовательное учреждение|'
+                      r'общеобразовательная организация|образовательная организация)\s+', '', key)
+        if core != key:
+            result.add((core, form[1]))
+    return result
 
 
 def school_kind(name):
@@ -166,6 +185,43 @@ def geography_matches(expected, candidate):
     return bool(tokens) and tokens <= actual
 
 
+def region_key(value):
+    return tuple(word for word in normalize(value).split()
+                 if word not in {'г', 'город', 'обл', 'область', 'республика', 'респ', 'край', 'ао'})
+
+
+def regions_match(expected, actual, config):
+    def keys(region):
+        key = region_key(region)
+        return {name for name, aliases in config.get('regions', {}).items()
+                if key and any(key == region_key(alias) for alias in (name, *aliases))}
+    return bool(region_key(expected)) and (
+        region_key(expected) == region_key(actual) or bool(keys(expected) & keys(actual))
+    )
+
+
+def program_matches(record, candidate, config):
+    kind = record.get('education_kind') or record.get('education')
+    accepted = {normalize(value) for value in (kind, *config.get('education', {}).get(kind, [])) if value}
+    return any(normalize(level) in accepted for level in candidate.get('education_levels') or [])
+
+
+def has_one_postal_address(candidate):
+    raw = candidate.get('address', '')
+    _, address, notes = postal_details(candidate)
+    if not address or len(address_localities(raw)) > 1 or re.search(r'[;\n]', raw.strip()):
+        return False
+    if any(note != 'Нет подтверждённого шестизначного индекса' for note in notes):
+        return False
+    # Адресат должен иметь адрес доставки. Запись только с городом или улицей
+    # не отличает одноимённые организации и корпуса.
+    houses = re.findall(r'(?<!\w)(?:д\.?|дом|владение|вл\.?)\s*\d+[а-яa-z]?(?:[/\-]\d+[а-яa-z]?)?',
+                        address, re.I)
+    if houses:
+        return len(houses) == 1 and not re.search(r'\d[а-яa-z]?\s*(?:,|\bи\b)\s*\d', address, re.I)
+    return bool(re.search(r',\s*\d+[а-яa-z]?(?:[/\-]\d+[а-яa-z]?)?\s*$', address, re.I))
+
+
 def inn_matches(source, candidate):
     source, candidate = str(source or '').strip(), str(candidate or '').strip()
     return bool(source and candidate) and (source == candidate or
@@ -231,21 +287,24 @@ def assess(record, candidate, config=None, *, by_name=False):
     name = candidate['candidate_name']
     combined = name + ' ' + candidate.get('short_name', '')
     source_num = school_numbers(record['name'])
-    target_num = school_numbers(name)
+    short_num = school_numbers(candidate.get('short_name', '')) if by_name else ()
+    target_num = school_numbers(name) or short_num
 
-    if source_num and target_num and source_num != target_num:
-        reasons.append('НОМЕР_НЕ_СОВПАЛ')
-    elif source_num and not target_num:
+    if source_num and (source_num != target_num or (short_num and source_num != short_num)):
         reasons.append('НОМЕР_НЕ_СОВПАЛ')
 
     source_type = institution_type(record['name'], cfg)
     target_type = institution_type(name, cfg)
+    if by_name:
+        target_type = target_type or institution_type(candidate.get('short_name', ''), cfg)
     if source_type and target_type and source_type != target_type:
         reasons.append('ТИП_НЕ_СОВПАЛ')
     source_kind = school_kind(record['name'])
     target_kind = school_kind(name)
+    if by_name:
+        target_kind = target_kind or school_kind(candidate.get('short_name', ''))
     if source_type == 'ШКОЛА' and (target_kind == 'ДОШКОЛЬНОЕ' or
-                                   source_kind and source_kind != target_kind):
+                                   source_kind and (target_kind or not by_name) and source_kind != target_kind):
         reasons.append('ТИП_НЕ_СОВПАЛ')
 
     if source_type == 'ШКОЛА' and re.search(r'дополнительного образования|музыкальн|школа искусств|спортивн|художественн', normalize(name)):
@@ -260,8 +319,11 @@ def assess(record, candidate, config=None, *, by_name=False):
         reasons.append('НЕТ_ИНН')
     if by_name and incompatible_candidate(record, candidate, cfg):
         reasons.append('НЕСОВМЕСТИМЫЙ_ТИП')
-    if by_name and not candidate.get('address'):
-        reasons.append('НЕТ_АДРЕСА_ДЛЯ_РАЗЛИЧЕНИЯ')
+    if by_name:
+        if not (source_type and source_type == target_type or program_matches(record, candidate, cfg)):
+            reasons.append('ТИП_ИЛИ_ПРОГРАММА_НЕ_ПОДТВЕРЖДЕНЫ')
+        if not has_one_postal_address(candidate):
+            reasons.append('ПОЧТОВЫЙ_АДРЕСАТ_НЕ_ПОДТВЕРЖДЁН')
     if by_name and 'РАЗНЫЕ_АДРЕСА_ОДНОИМЁННЫХ_ОУ' in record.get('flags', []):
         source_address = address_key(record.get('school_address_raw'))
         if not source_address or source_address != address_key(candidate.get('address')):
@@ -294,14 +356,17 @@ def assess(record, candidate, config=None, *, by_name=False):
                     actual_geo = next(iter(localities))
                 aliases = cfg.get('cities', {}).get(expected, {}).get('explicit_aliases', [])
                 options = {locality_key(value) for value in (expected, *aliases) if value}
-                geo_matches[field] = locality_key(actual_geo) in options
+                geo_matches[field] = locality_key(actual_geo) in options and localities <= options
             else:
-                regions = matches(candidate.get('address', ''), cfg.get('regions', {})) if not actual_geo else set()
+                regions = matches(candidate.get('address', ''), cfg.get('regions', {}))
                 if len(regions) == 1:
-                    actual_geo = next(iter(regions))
-                geo_matches[field] = geography_matches(expected, actual_geo)
+                    actual_geo = actual_geo or next(iter(regions))
+                geo_matches[field] = regions_match(expected, actual_geo, cfg) and all(
+                    regions_match(expected, region, cfg) for region in regions)
             candidate[field] = expected if geo_matches[field] else actual_geo
-            if expected and not geo_matches[field]:
+            if not expected:
+                reasons.append('РЕГИОН_НЕ_ОПРЕДЕЛЕН' if field == 'region' else 'НАСЕЛЁННЫЙ_ПУНКТ_НЕ_ОПРЕДЕЛЁН')
+            elif not geo_matches[field]:
                 reasons.append(field.upper() + ('_НЕ_СОВПАЛ' if actual_geo else '_НЕ_ПОДТВЕРЖДЁН'))
         else:
             if field == 'city' or not actual_geo:
@@ -340,11 +405,11 @@ def assess(record, candidate, config=None, *, by_name=False):
     exact_name = bool(normalized_name == normalize(record['name']) and re.search(
         r'\b(?:учреждени\w*|организаци\w*)\b', normalized_name))
     if by_name:
-        exact_name = bool(record.get('city') and (source_num or key) and school_name_key(record['name'])
-                          in {school_name_key(name), school_name_key(candidate.get('short_name', ''))})
-        if not record.get('city') and source_num and not distinctive:
-            reasons.append('НЕТ_НАСЕЛЁННОГО_ПУНКТА_ДЛЯ_ОДНОИМЁННОЙ_ШКОЛЫ')
-    identity = exact_inn or exact_name or numbered_city or distinctive
+        exact_name = bool((source_num or key) and name_variants(record['name'], cfg).intersection(
+            name_variants(name, cfg) | name_variants(candidate.get('short_name', ''), cfg)))
+        if not exact_name:
+            reasons.append('ВАРИАНТ_НАЗВАНИЯ_НЕ_ПОДТВЕРЖДЁН')
+    identity = exact_name if by_name else exact_inn or exact_name or numbered_city or distinctive
     if not identity:
         reasons.append('НЕДОСТАТОЧНО_ПРИЗНАКОВ')
 
@@ -401,7 +466,7 @@ def assess(record, candidate, config=None, *, by_name=False):
         else:
             raw_score -= penalties.get("inactive_status", 30.0)
 
-        if numbered_city and not reasons:
+        if not by_name and numbered_city and not reasons:
             raw_score = max(raw_score, thresholds.get("numbered_city_min_score", 95.0))
 
         score = round(max(0.0, min(100.0, raw_score)), 1)
@@ -409,6 +474,13 @@ def assess(record, candidate, config=None, *, by_name=False):
     auto_min = thresholds.get("auto_match_min_score", 90.0)
     eligible = bool(identity and not reasons and score >= auto_min)
 
+    if by_name:
+        # Недоказанное написание и отсутствующий адрес не исключают
+        # возможного адресата. Они лишь запрещают подтвердить его автоматически.
+        uncertain = {'ПОЧТОВЫЙ_АДРЕСАТ_НЕ_ПОДТВЕРЖДЁН', 'ВАРИАНТ_НАЗВАНИЯ_НЕ_ПОДТВЕРЖДЁН',
+                     'НЕДОСТАТОЧНО_ПРИЗНАКОВ', 'CITY_НЕ_ПОДТВЕРЖДЁН', 'REGION_НЕ_ПОДТВЕРЖДЁН'}
+        candidate['plausible'] = bool((exact_name or source_num and source_num == target_num)
+                                      and not set(reasons) - uncertain)
     return {**candidate, 'score': score, 'reasons': sorted(set(reasons)), 'eligible': eligible}
 
 
@@ -421,6 +493,16 @@ def choose(record, candidates, config=None, *, by_name=False):
     ranked = [assess(record, c, cfg, by_name=by_name) for c in candidates
               if not by_name or not incompatible_candidate(record, c, cfg)]
     ranked.sort(key=lambda c: (c['eligible'], c['score'], c['legal_status'] in {'ACTIVE', 'Действующее'}), reverse=True)
+
+    if by_name:
+        recipients = {(c['school_id'], postal_details(c)[0]) for c in ranked if c['plausible']}
+        if len(recipients) > 1:
+            for candidate in ranked:
+                if candidate['plausible']:
+                    candidate['eligible'] = False
+                    candidate['reasons'].append('НЕСКОЛЬКО_ПОЧТОВЫХ_АДРЕСАТОВ')
+            return None, ranked
+        return next((candidate for candidate in ranked if candidate['eligible']), None), ranked
 
     key_for = lambda c: candidate_key(c, by_name)
     eligible_inns = {key_for(c) for c in ranked if c['eligible']}
@@ -501,14 +583,22 @@ class LicenseSearch:
         nums = school_numbers(record['name'])
         tokens = [max(significant, key=lambda w: (len(w), w))] if significant else []
         if nums:
-            tokens.append(nums[0])
+            # В индексе разделители номера нормализованы как пробелы.
+            # По базовой части собираем также возможных тёзок. Полный номер
+            # и вариант названия проверяются после чтения выдачи.
+            number_token = normalize(nums[0]).split()[0]
+            tokens = [number_token] if self.by_name else [*tokens, number_token]
         if not tokens:
             return [], False
         region_options = [r for r in self.regions if geography_matches(record['region'], r)] if record['region'] else []
         key = (tuple(tokens), tuple(region_options))
         if key not in self.cache:
-            condition = ' AND '.join('instr(search_name, ?) > 0' for _ in tokens)
-            parameters = list(tokens)
+            if self.by_name and nums:
+                condition = "instr(' ' || search_name || ' ', ?) > 0"
+                parameters = [f" {tokens[0]} "]
+            else:
+                condition = ' AND '.join('instr(search_name, ?) > 0' for _ in tokens)
+                parameters = list(tokens)
             if region_options:
                 condition += ' AND region IN (' + ','.join('?' for _ in region_options) + ')'
                 parameters += region_options
@@ -624,8 +714,15 @@ def acceptance_status(selected, ranked, record, config):
 def update_pending_group(group, candidates):
     proposal = max((candidate for candidate in candidates if candidate['eligible']),
                    key=lambda candidate: candidate['score'], default=None)
-    status = 'ПРОВЕРИТЬ' if proposal else 'ВРУЧНАЯ' if candidates else 'НЕ_НАЙДЕНО'
-    group.update(review_candidate=proposal, status=status, decision_reason=status)
+    blockers = list(group.get('review_blockers', []))
+    if group.get('license_truncated') or group.get('registry_truncated'):
+        blockers.append('НЕПОЛНАЯ_ВЫДАЧА')
+    if any('НЕСКОЛЬКО_ПОЧТОВЫХ_АДРЕСАТОВ' in candidate['reasons'] for candidate in candidates):
+        blockers.append('НЕСКОЛЬКО_ПОЧТОВЫХ_АДРЕСАТОВ')
+    if blockers:
+        proposal = None
+    status = 'ПРОВЕРИТЬ' if proposal else 'ВРУЧНАЯ' if candidates or blockers else 'НЕ_НАЙДЕНО'
+    group.update(review_candidate=proposal, status=status, decision_reason=blockers[0] if blockers else status)
 
 
 def resolve_source(result, source, search_candidates, config, *, on_progress=None, check_cancel=None,
@@ -646,11 +743,18 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
         group_id = group['group_id']
         members = [by_id[rid] for rid in group['record_ids']]
         decision = confirmed_for(members, manual_decisions or {}, by_name=True)
+        blockers = [code for field, code in (
+            ('region', 'РЕГИОН_НЕ_ОПРЕДЕЛЕН'), ('city', 'НАСЕЛЁННЫЙ_ПУНКТ_НЕ_ОПРЕДЕЛЁН')
+        ) if not members[0].get(field)]
+        if any('КОНФЛИКТ' in flag for flag in members[0].get('flags', [])):
+            blockers.insert(0, 'ПРОТИВОРЕЧИЕ_В_ИСТОЧНИКЕ')
         if decision:
             selected, ranked, truncated = decision['candidate'], [], False
         else:
             found, truncated = search_candidates(members[0], group_id)
             selected, ranked = choose(members[0], found, config, by_name=True)
+            if found and not ranked:
+                blockers.append('НЕСОВМЕСТИМЫЙ_ТИП')
             if truncated or source != 'registry':
                 selected = None
         status = 'ПРОВЕРЕНО' if decision else 'АВТО' if selected else 'НЕ_НАЙДЕНО'
@@ -658,6 +762,7 @@ def resolve_source(result, source, search_candidates, config, *, on_progress=Non
         resolutions[group_id] = {
             'group_id': group_id, 'record_ids': group['record_ids'], 'source_name': members[0]['name'],
             'selected': selected, 'status': status, 'decision_reason': status,
+            'review_blockers': blockers,
             'review_candidate': None,
             'license_used': (source == 'registry' and not decision and source_available())
                             or previous_group.get('license_used', False),

@@ -14,7 +14,7 @@ from openpyxl import Workbook, load_workbook
 from .export import add_table
 from .letters import valid_inn
 from .normalization import normalize
-from .school_identity import candidate_key, INCOMPATIBLE_REASONS
+from .school_identity import candidate_key, describe_review_reasons, INCOMPATIBLE_REASONS
 
 
 DEFAULT_STORE = Path(__file__).resolve().parents[2] / 'manual_decisions.json'
@@ -156,11 +156,18 @@ def review_rows(result):
                 distinct.setdefault(code, option)
         top = list(distinct.values())[:3]
         reasons = sorted({reason for c in top for reason in c.get('reasons', [])})
+        if by_name:
+            reasons = [*group.get('review_blockers', []), *reasons]
+            if group.get('license_truncated') or group.get('registry_truncated'):
+                reasons.insert(0, 'НЕПОЛНАЯ_ВЫДАЧА')
+            if not top:
+                reasons.extend(reason for candidate in options[:3] for reason in candidate.get('reasons', []))
+        reason_text = describe_review_reasons(reasons) if by_name else '\n'.join(reasons)
         empty_reason = 'Нет кандидатов для подтверждения' if by_name else 'Кандидаты не найдены'
         rows.append({'group_id': group['group_id'], 'source_name': member.get('name', ''),
                      'region': member.get('region', ''), 'city': member.get('city', ''),
                      'status': group['status'], 'options': top,
-                     'reason': '\n'.join(reasons) or ('Нужен выбор оператора' if top else empty_reason),
+                     'reason': reason_text or ('Нужен выбор оператора' if top else empty_reason),
                      'candidates': '\n'.join(f"{candidate_key(c, by_name)} | {c['candidate_name']} | {c.get('address', '')} | {c.get('score', '')} | {c.get('source', '')}" for c in top),
                      'result_id': identity})
     return rows
