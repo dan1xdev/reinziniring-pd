@@ -3,8 +3,9 @@ from collections import defaultdict
 import re
 import unicodedata
 
-from .normalization import normalize
-from .school_identity import candidate_key, school_name_key, INCOMPATIBLE_REASONS
+from .name_forms import name_version, source_recipient
+from .normalization import ABBREVIATIONS, normalize
+from .school_identity import candidate_key, school_name_key, INCOMPATIBLE_REASONS, postal_candidate
 
 
 LETTER_COLUMNS = [
@@ -158,7 +159,7 @@ _ABBREVIATIONS = {
     "МКОУ", "МОУ", "ФГБОУ", "ФГАОУ",
     "АНО", "НОУ", "ОУ", "СПО",
     "РФ", "РАН", "МГУ", "СПБГУ",
-}
+} | {word.upper() for word in ABBREVIATIONS if word not in {"им", "им."}}
 
 _GEOGRAPHY = {
     "москвы": "Москвы",
@@ -185,8 +186,7 @@ def _repair_uppercase(name):
     ]
 
     all_caps = (
-        len(words) >= 2
-        and bool(ordinary)
+        any(len(word) > 1 for word in ordinary)
         and all(word.isupper() for word in words)
     )
 
@@ -218,12 +218,18 @@ def _repair_uppercase(name):
         name,
     )
 
+    name = re.sub(
+        r"(\b(?:имени|им\.)\s+)((?:[а-яё]\.\s*)+)([а-яё-]+)",
+        lambda match: match[1] + match[2].upper() + match[3].title(),
+        name,
+    )
     return name, True
 
 
-def _repair_quotes(name):
+def _quote_details(name):
     # Внешние кавычки — ёлочки, вложенные — лапки; незакрытые пары закрываем в конце.
     result, opened = [], []
+    nested = unbalanced = False
     for index, char in enumerate(name):
         if char not in '«»„“”"':
             result.append(char)
@@ -237,23 +243,26 @@ def _repair_quotes(name):
             opening = not opened or (index > 0 and name[index - 1].isspace()
                                      and bool(following) and following.isalnum())
         if opening:
+            nested = nested or bool(opened)
             result.append('«' if len(opened) % 2 == 0 else '„')
             opened.append(char)
         elif opened:
             opened.pop()
             result.append('»' if len(opened) % 2 == 0 else '“')
         else:
+            unbalanced = True
             result.append(char)
+    unbalanced = unbalanced or bool(opened)
     while opened:
         opened.pop()
         result.append('»' if len(opened) % 2 == 0 else '“')
-    return ''.join(result)
+    return ''.join(result), nested, unbalanced
 
 
 def official_typography(value):
     name = unicodedata.normalize("NFC", _value(value))
 
-    name = _repair_quotes(name)
+    name, _, _ = _quote_details(name)
 
     name = re.sub(r"\s*№\s*(?=\d)", " № ", name)
     name = re.sub(r"\s+([,.;:»“])", r"\1", name)
@@ -379,7 +388,7 @@ def _initial_case(form, original):
     return form[0].upper() + form[1:] if original[0].isupper() else form
 
 
-def genitive_official_name(name):
+def genitive_official_name(name, *, suggest=False):
     if not name:
         return "", False
 
@@ -388,6 +397,7 @@ def genitive_official_name(name):
     words = outside.strip().split()
     converted = list(words)
     index, has_head = 0, False
+    uncertain = False
 
     while index < len(words):
         if has_head and words[index].casefold() in {"имени", "им."}:
@@ -420,8 +430,17 @@ def genitive_official_name(name):
             converted[index] = word[:-2] + "ого"
             index += 1
             continue
-        if index == len(words) or words[index].casefold() not in _NOUNS or words[index].isupper():
-            return "", False
+        if index == len(words):
+            if not suggest:
+                return "", False
+            uncertain = True
+            break
+        if word.casefold() not in _NOUNS or word.isupper():
+            if not suggest:
+                return "", False
+            uncertain = True
+            index += 1
+            continue
         converted[index] = _initial_case(_NOUNS[words[index].casefold()], words[index])
         has_head = True
         index += 1
@@ -431,7 +450,7 @@ def genitive_official_name(name):
     result = ' '.join(converted)
     if separator:
         result += " «" + inside
-    return result, True
+    return result, not uncertain
 
 
 def _person_ok(name):
@@ -530,12 +549,56 @@ def _preferred_candidates(groups):
     return primary or candidates
 
 
-def _prepare_one(inn, groups, students, override=None, *, by_name=False):
+def _expanded_official_name(name):
+    outside, quote, inside = name.partition('«')
+    outside = re.sub(r'\bим\.(?=\s|$)', 'имени', outside, flags=re.I)
+    outside = re.sub(r'\b[а-яё]{2,}\b',
+                     lambda match: ABBREVIATIONS.get(match[0].casefold(), match[0]),
+                     outside, flags=re.I)
+    return outside[:1].upper() + outside[1:] + quote + inside
+
+
+def _validated_forms(forms, version):
+    if not version:
+        raise ValueError('Для подтверждения нужно официальное название из карточки учреждения.')
+    if forms.get('name_version', version) != version:
+        raise ValueError('Официальное название изменилось. Обновите результат и проверьте формы.')
+    validated = {}
+    for field in ('official_name', 'genitive_name'):
+        value = forms.get(field)
+        if not isinstance(value, str) or not value.strip() or len(value) > 2000:
+            raise ValueError('Введите оба названия длиной до 2 000 символов.')
+        formatted, _, unbalanced = _quote_details(_value(value))
+        if unbalanced:
+            raise ValueError('Проверьте парность кавычек.')
+        if re.search(r'[\x00-\x08\x0b\x0c\x0e-\x1f\ud800-\udfff\ufffe\uffff]', formatted):
+            raise ValueError('Название содержит символ, который нельзя записать в Excel.')
+        validated[field] = formatted
+    return {**validated, 'verified': True, 'name_version': version}
+
+
+def _prepare_one(recipient, groups, students, override=None, *, by_name=False,
+                 approvals=None, confirmed_forms=None):
     checks = []
     candidates = _preferred_candidates(groups)
     chosen = candidates[0] if candidates else {}
 
-    if not by_name and not valid_inn(inn):
+    version = name_version(chosen)
+    lineage = source_recipient(chosen) if by_name else ''
+    saved, known_codes, known_sources = approvals or ({}, set(), set())
+    form_checks = []
+    if confirmed_forms is not None:
+        override = _validated_forms(confirmed_forms, version)
+    elif (recipient, version) in saved:
+        override = {**saved[recipient, version], 'name_version': version}
+    elif override and override.get('name_version') != version:
+        form_checks.append('Официальное название изменилось — проверьте обе формы')
+        override = None
+
+    if not override and (recipient in known_codes or lineage in known_sources) and not form_checks:
+        form_checks.append('Официальное название изменилось — проверьте обе формы')
+
+    if not by_name and not valid_inn(recipient):
         checks.append("ИНН не прошёл проверку контрольной суммы")
 
     if not candidates:
@@ -565,76 +628,45 @@ def _prepare_one(inn, groups, students, override=None, *, by_name=False):
         if len(spellings) == 1:
             official_name, restored = official_typography(spellings.pop())
 
-    if not official_name:
-        checks.append("Отсутствует официальное название")
+    if by_name and official_name:
+        _, nested, unbalanced = _quote_details(_value(chosen.get('candidate_name')))
+        if nested or unbalanced:
+            form_checks.append('Сложные или непарные кавычки — проверьте обе формы')
+        official_name = _expanded_official_name(official_name)
+        outside = official_name.partition('«')[0]
+        if any(word.isupper() and len(word) > 1 for word in re.findall(r'[А-ЯЁа-яёA-Za-z]+', outside)):
+            form_checks.append('Аббревиатура в официальном названии требует проверки')
 
-    if official_name.count("«") != official_name.count("»"):
-        checks.append("Несбалансированные кавычки в названии")
+    if not official_name:
+        form_checks.append("Отсутствует официальное название")
 
     if restored:
-        checks.append(
-            "Регистр восстановлен автоматически — проверить"
-        )
+        form_checks.append("Регистр восстановлен автоматически — проверить")
 
-    suspicious_words = [
-        word
-        for word in re.findall(
-            r"[А-Яа-яЁёA-Za-z]+", official_name
-        )
-        if (
-            len(word) > 3
-            and word.isupper()
-            and word not in _ABBREVIATIONS
-        )
-    ]
+    if any(len(word) > 3 and word.isupper() and word not in _ABBREVIATIONS
+           for word in re.findall(r"[А-Яа-яЁёA-Za-z]+", official_name)):
+        form_checks.append("Регистр отдельных слов требует проверки")
 
-    if suspicious_words:
-        checks.append(
-            "Регистр отдельных слов требует проверки"
-        )
-
-    genitive, template_ok = genitive_official_name(
-        official_name
-    )
-
+    genitive, template_ok = genitive_official_name(official_name)
+    suggested_genitive = genitive
     if not template_ok:
-        checks.append("Родительный падеж требует проверки")
+        form_checks.append("Родительный падеж требует проверки")
+        if by_name:
+            suggested_genitive, _ = genitive_official_name(official_name, suggest=True)
 
+    approval = None
     if override and override.get("verified") is True:
-        manual_name = _value(override.get("official_name"))
-        manual_genitive = _value(
-            override.get("genitive_name")
-        )
-
-        corrected, _ = official_typography(manual_name)
-
-        if (
-            corrected
-            and manual_genitive
-            and corrected.count("«") == corrected.count("»")
-            and manual_genitive.count("«")
-                == manual_genitive.count("»")
-        ):
-            official_name = corrected
-            genitive = manual_genitive
-
-            checks = [
-                check for check in checks
-                if not check.startswith((
-                    "Регистр восстановлен",
-                    "Регистр отдельных слов",
-                    "Родительный падеж",
-                ))
-                and check not in {
-                    "Отсутствует официальное название",
-                    "Несбалансированные кавычки в названии",
-                }
-            ]
+        try:
+            approval = _validated_forms(override, version)
+        except ValueError:
+            form_checks.append("Подтверждённые исправления заполнены неверно")
         else:
-            checks.append(
-                "Подтверждённые исправления заполнены неверно"
-            )
+            official_name = approval['official_name']
+            genitive = suggested_genitive = approval['genitive_name']
+            form_checks.clear()
+            approval['source_recipient'] = lineage
 
+    checks.extend(form_checks)
     addresses = {
         _normalized(candidate.get("address"))
         for candidate in candidates
@@ -669,7 +701,7 @@ def _prepare_one(inn, groups, students, override=None, *, by_name=False):
 
     fragment = ""
 
-    if people and genitive:
+    if people and genitive and (not by_name or not form_checks):
         if len(people_names) == 1:
             fragment = (
                 f"Благодарим коллектив {genitive} "
@@ -692,9 +724,13 @@ def _prepare_one(inn, groups, students, override=None, *, by_name=False):
             if not checks else "Проверить"
         ),
         "letter_type": kind,
-        ("school_id" if by_name else "inn"): inn,
+        ("school_id" if by_name else "inn"): recipient,
         "official_name": official_name,
         "genitive_name": genitive,
+        "suggested_genitive_name": suggested_genitive,
+        "name_version": version,
+        "form_checks": "\n".join(sorted(set(form_checks))),
+        "name_form_approval": approval,
         "students": ", ".join(people_names),
         "files": "\n".join(person["file"] for person in people),
         "student_count": len(people_names),
@@ -714,12 +750,12 @@ def _prepare_one(inn, groups, students, override=None, *, by_name=False):
 
 def pending_school_groups(result):
     groups = {group['group_id']: group for group in result['resolution']['groups']}
-    selected = {gid: candidate_key(group['selected'], True) for gid, group in groups.items()
+    selected = {gid: candidate_key(postal_candidate(group['selected']), True) for gid, group in groups.items()
                 if group.get('selected')}
     confirmed_codes = set(selected.values())
     related = defaultdict(set)
     for candidate in result['resolution']['candidates']:
-        gid, code = candidate['group_id'], candidate_key(candidate, True)
+        gid, code = candidate['group_id'], candidate_key(postal_candidate(candidate), True)
         if gid not in selected and gid in groups and code in confirmed_codes and not (
                 INCOMPATIBLE_REASONS.intersection(candidate.get('reasons', []))):
             related[code].add(gid)
@@ -747,8 +783,22 @@ def pending_school_groups(result):
     return related
 
 
-def prepare_letters(result, overrides=None):
+def version_result_overrides(result):
+    by_name = result.get('identity') == 'school'
+    groups = defaultdict(list)
+    for group in result['resolution']['groups']:
+        if group.get('selected'):
+            recipient = postal_candidate(group['selected'], by_name)
+            groups[candidate_key(recipient, by_name)].append({**group, 'selected': recipient})
+    for code, form in result.get('form_overrides', {}).items():
+        candidates = _preferred_candidates(groups.get(code, []))
+        if candidates:
+            form.setdefault('name_version', name_version(candidates[0]))
+
+
+def prepare_letters(result, overrides=None, *, approvals=None):
     overrides = overrides or {}
+    previous_forms = result.get("form_overrides", {})
 
     by_name = result.get("identity") == "school"
     id_field = "school_id" if by_name else "inn"
@@ -759,13 +809,16 @@ def prepare_letters(result, overrides=None):
         "resolution", {}
     ).get("groups", []):
 
-        selected = group.get("selected")
+        selected = postal_candidate(group.get("selected"), by_name)
 
         if selected and candidate_key(selected, by_name):
             inn = candidate_key(selected, by_name)
-            groups_by_inn[inn].append(group)
+            groups_by_inn[inn].append({**group, "selected": selected})
         else:
             unresolved.append(group)
+
+    if overrides.keys() - groups_by_inn.keys():
+        raise ValueError('Для подтверждения форм выберите подтверждённое учреждение.')
 
     by_id = {
         record.get("record_id"): record
@@ -786,8 +839,10 @@ def prepare_letters(result, overrides=None):
             inn,
             groups,
             students_by_inn.get(inn, []),
-            overrides.get(inn),
+            previous_forms.get(inn),
             by_name=by_name,
+            approvals=approvals,
+            confirmed_forms=overrides.get(inn),
         )
 
         member_ids = {
@@ -813,6 +868,11 @@ def prepare_letters(result, overrides=None):
                 f"Возможно, список поступивших неполный. Связанных групп на проверке: {len(related[inn])}.")))
         rows.append(row)
 
+    options_by_group = defaultdict(dict)
+    if by_name:
+        for option in result['resolution'].get('candidates', []):
+            options_by_group[option['group_id']][candidate_key(option, True)] = option
+
     for group in unresolved:
         members = [
             by_id[record_id]
@@ -832,9 +892,20 @@ def prepare_letters(result, overrides=None):
         ]
 
         proposal = group.get('review_candidate')
+        options = options_by_group.get(group.get('group_id'), {})
+        pending_site = None
+        if not proposal and len(options) == 1:
+            option = next(iter(options.values()))
+            if option.get('previous_card_codes'):
+                pending_site = option
+                proposal = postal_candidate(option)
         proposed_group = {**group, 'selected': proposal} if proposal else group
         row = _prepare_one(candidate_key(proposal, by_name) if proposal else '', [proposed_group], students,
-                           by_name=by_name)
+                           by_name=by_name, approvals=approvals if pending_site else None)
+        if pending_site:
+            row['awaiting_site_choice'] = True
+            row['name_form_approval'] = None
+            row['letter_fragment'] = ''
         row['status'] = 'Проверить'
         if not proposal:
             row['official_name'] = _value(group.get('source_name'))
@@ -874,7 +945,7 @@ def prepare_letters(result, overrides=None):
         ids = row['source_record_ids'].splitlines()
         members = [by_id[i] for i in ids if i in by_id]
         groups = [groups_by_record[i] for i in ids if i in groups_by_record]
-        selected = [g.get('selected') or g.get('review_candidate') for g in groups if g.get('selected') or g.get('review_candidate')]
+        selected = [postal_candidate(g.get('selected') or g.get('review_candidate'), by_name) for g in groups if g.get('selected') or g.get('review_candidate')]
         regions = {c.get('region') for c in selected if c.get('region')}
         ogrns = {c.get('candidate_ogrn') for c in selected if c.get('candidate_ogrn')}
         statuses = {g.get('status', '') for g in groups}
@@ -894,6 +965,11 @@ def prepare_letters(result, overrides=None):
                    flags='; '.join(sorted(flags)),
                    operator_comment='\n'.join(comments))
 
+    result["form_overrides"] = {}
+    for row in rows:
+        approval = row.pop("name_form_approval")
+        if approval:
+            result["form_overrides"][row[id_field]] = approval
     result["letters_ready"] = ready
     result["letters_review"] = review
 

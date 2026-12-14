@@ -1,10 +1,12 @@
 import json
+from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
 from openpyxl import load_workbook
 
+from ou_processor.dadata import DaDataError
 from ou_processor.full_run import aggregate, save
 from ou_processor.geography import extract_geography
 from ou_processor.letters import genitive_official_name
@@ -12,6 +14,7 @@ from ou_processor.manual_review import confirmed_for, load_store, manual_key, re
 from ou_processor.pipeline import process
 from ou_processor.resolution import resolve_source
 from ou_processor.school_identity import school_id
+from ou_processor.workflow import search
 
 
 CONFIG = json.loads((Path(__file__).resolve().parents[1] / 'config.json').read_text(encoding='utf-8'))
@@ -92,6 +95,59 @@ class AnalystFeedbackTests(unittest.TestCase):
                 self.assertEqual(sum(bool(row['found_official_name']) for row in result['records']), 1)
             finally:
                 book.close()
+
+    def test_dadata_limit_preserves_last_candidates_and_confirmed_group(self):
+        calculated = students()
+        resolve_source(calculated, 'registry', lambda *_: ([school()], False), CONFIG)
+        confirmed = next(group for group in calculated['resolution']['groups'] if group['selected'])
+        pending = next(group for group in calculated['resolution']['groups'] if not group['selected'])
+        confirmed_before = deepcopy(confirmed)
+        alternatives = [
+            school(source='DaData'),
+            school(source='DaData', address='119019, г. Москва, ул. Примерная, д. 2'),
+        ]
+        resolve_source(calculated, 'dadata', lambda *_: (alternatives, False), CONFIG, pending_only=True)
+        candidates_before = [candidate for candidate in calculated['resolution']['candidates']
+                             if candidate['group_id'] == pending['group_id'] and candidate['source'] == 'DaData']
+        self.assertEqual(len(candidates_before), 2)
+
+        class LimitedClient:
+            def __init__(self):
+                self.calls = 0
+
+            def suggest(self, query):
+                self.calls += 1
+                if self.calls > 1:
+                    raise DaDataError('ЛИМИТ_ЗАПРОСОВ')
+                return [{'value': NAME, 'data': {
+                    'inn': '1111111111', 'name': {'full_with_opf': NAME},
+                    'state': {'status': 'ACTIVE'}, 'branch_type': 'MAIN',
+                    'address': {'unrestricted_value': ADDRESS, 'data': {
+                        'postal_code': '119019', 'region_with_type': 'г Москва',
+                        'city_with_type': 'г Москва'}}}}]
+
+        with TemporaryDirectory() as directory:
+            search(calculated, 'unused', CONFIG, source='dadata', licenses_path=directory,
+                   cache=Path(directory) / 'cache.json', client=LimitedClient(), pending_only=True)
+
+        groups = {group['group_id']: group for group in calculated['resolution']['groups']}
+        self.assertEqual(groups[confirmed['group_id']], confirmed_before)
+        preserved = [candidate for candidate in calculated['resolution']['candidates']
+                     if candidate['group_id'] == pending['group_id'] and candidate['source'] == 'DaData']
+        self.assertEqual(preserved, candidates_before)
+        failed = groups[pending['group_id']]
+        self.assertEqual(failed['processing_source'], 'DaData')
+        self.assertEqual(failed['processing_error'], 'ЛИМИТ_ЗАПРОСОВ')
+        self.assertTrue(failed['unprocessed_rows'])
+        self.assertNotEqual(failed['status'], 'НЕ_НАЙДЕНО')
+
+        resolve_source(calculated, 'dadata', lambda *_: (alternatives, False), CONFIG, pending_only=True)
+        retried = next(group for group in calculated['resolution']['groups']
+                       if group['group_id'] == pending['group_id'])
+        self.assertNotIn('processing_error', retried)
+        self.assertEqual(len([candidate for candidate in calculated['resolution']['candidates']
+                              if candidate['group_id'] == pending['group_id']
+                              and candidate['source'] == 'DaData']), 2)
 
     def test_old_manual_choice_with_conflicting_city_is_not_reused(self):
         record = students()['records'][0]

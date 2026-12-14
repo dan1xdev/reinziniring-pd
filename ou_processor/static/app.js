@@ -4,6 +4,7 @@ let files = [], config = null, busy = false, currentJob = null, timer = null, re
 const sheets = new Map();
 let manualPending = 0;
 let schoolIdentity = false;
+let knownCards = [];
 function showError(message) { $('error').textContent = message; $('error').hidden = !message; }
 function setBusy(value) { busy = value; $('controls').disabled = value; updateButton(); }
 function updateButton() {
@@ -201,12 +202,12 @@ $('forget-token').onclick = async () => {
     $('token').value = ''; await refreshRegistry();
   } catch (error) { showError(error.message); }
 };
-async function saveDecision(groupId, inn, comment, button, card) {
+async function saveDecision(groupId, inn, comment, button, card, recipientCode, aliasCode, historicalCode, period) {
   button.disabled = true;
   try {
     const result = await request('/api/jobs/' + currentJob + '/decisions', {
       method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':config.csrf},
-      body:JSON.stringify({group_id:groupId, [schoolIdentity ? 'school_id' : 'inn']:inn, comment})
+      body:JSON.stringify({group_id:groupId, [schoolIdentity ? 'school_id' : 'inn']:inn, comment, recipient_code:recipientCode, alias_code:aliasCode, historical_code:historicalCode, period})
     });
     renderResult(result.job);
   } catch (error) { showError(error.message); button.disabled = false; }
@@ -235,8 +236,9 @@ function renderManualReview(items, selectionItems=[]) {
     const select = document.createElement('select'); select.setAttribute('aria-label','Кандидат для подтверждения');
     const placeholder = document.createElement('option'); placeholder.value=''; placeholder.textContent='Выберите кандидата'; select.append(placeholder);
     (item.options || []).slice(0,3).forEach(c => {
-      const option = document.createElement('option'); option.value=String(c.school_id || c.candidate_inn || '');
-      option.textContent = `${c.candidate_name || 'Без названия'} — ${c.address || 'адрес не указан'} — балл ${c.score ?? 'н/д'} — ${c.source || 'источник не указан'} — ${(c.reasons || []).join(', ') || 'требует подтверждения'}`;
+      const option = document.createElement('option'); option.value=String(schoolIdentity ? (c.school_id || '') : (c.candidate_inn || ''));
+      const details = schoolIdentity ? [c.institution_type, c.education_program, c.institution_number && '№ ' + c.institution_number, c.region, c.city].filter(Boolean).join(' · ') : '';
+      option.textContent = `${schoolIdentity ? '[' + c.school_id + '] ' : ''}${c.candidate_name || 'Без названия'}${details ? ' — ' + details : ''} — ${c.address || 'адрес не указан'} — балл ${c.score ?? 'н/д'} — ${c.source || 'источник не указан'} — ${(c.reasons || []).join(', ') || 'требует подтверждения'}`;
       select.append(option);
     });
     card.append(select);
@@ -268,10 +270,21 @@ function renderManualReview(items, selectionItems=[]) {
     lookups.append(dadata, rusprofile);
     card.append(lookups);
     const comment = document.createElement('textarea'); comment.maxLength=1000; comment.placeholder='Комментарий (необязательно)'; comment.setAttribute('aria-label','Комментарий к решению'); card.append(comment);
+    const recipient = document.createElement('input'), alias = document.createElement('input'), historical = document.createElement('input'), period = document.createElement('input');
+    if (schoolIdentity) {
+      const details = document.createElement('details');
+      const summary = document.createElement('summary'); summary.textContent='Связать площадку или прежнее название'; details.append(summary);
+      for (const [field, label, listId] of [[recipient, 'Код почтового получателя (или САМОСТОЯТЕЛЬНО)', 'recipient-codes'], [alias, 'Код прежней карточки', 'card-codes'], [historical, 'Историческое название: известная карточка (вместо кандидата)', 'card-codes'], [period, 'Период исторического названия (ГГГГ или ГГГГ-ГГГГ)', '']]) {
+        const wrapper = document.createElement('label'); wrapper.textContent=label;
+        if (listId) field.setAttribute('list', listId); field.placeholder=listId ? 'Введите или выберите код' : 'Год или интервал'; wrapper.append(field); details.append(wrapper);
+      }
+      const note = document.createElement('p'); note.className='muted'; note.textContent='Для связи укажите основание в комментарии. При отсутствии связи карточка остаётся отдельной; для филиала получатель обязателен.'; details.append(note);
+      card.append(details);
+    }
     const save = document.createElement('button'); save.type='button'; save.className='primary'; save.textContent='Подтвердить учреждение';
     const status = document.createElement('p'); status.className='decision-status muted';
-    save.onclick = () => { if (!select.value) return showError('Выберите учреждение из списка кандидатов.'); saveDecision(item.group_id, select.value, comment.value, save, card); };
-    if (!(item.options || []).length) save.disabled=true;
+    save.onclick = () => { if (!select.value && !historical.value.trim()) return showError('Выберите кандидата или известную историческую карточку.'); if (historical.value.trim() && (select.value || recipient.value.trim() || alias.value.trim())) return showError('Историческую связь подтверждайте отдельно от кандидата и других связей.'); saveDecision(item.group_id, select.value, comment.value, save, card, recipient.value.trim(), alias.value.trim(), historical.value.trim(), period.value.trim()); };
+    if (!(item.options || []).length && (!schoolIdentity || !knownCards.length)) save.disabled=true;
     card.append(save,status); list.append(card);
   });
 }
@@ -287,8 +300,11 @@ function renderForms(rows) {
   schools.onchange = () => {
     const row = rows[schools.selectedIndex];
     $('form-official').value = row.official_name;
-    $('form-genitive').value = row.genitive_name;
-    $('form-reasons').textContent = row.checks;
+    $('form-genitive').value = row.suggested_genitive_name;
+    $('form-reasons').textContent = row.form_checks;
+    $('form-official').readOnly = $('form-genitive').readOnly = Boolean(row.awaiting_site_choice);
+    form.querySelector('button').disabled = Boolean(row.awaiting_site_choice);
+    $('form-genitive').placeholder = row.suggested_genitive_name ? '' : 'Введите форму вручную';
   };
   schools.onchange();
   form.onsubmit = async event => {
@@ -298,17 +314,47 @@ function renderForms(rows) {
     try {
       const response = await request('/api/jobs/' + currentJob + '/confirm-form', {
         method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':config.csrf},
-        body:JSON.stringify({[schoolIdentity ? 'school_id' : 'inn']:schools.value, official_name:$('form-official').value,
+        body:JSON.stringify({[schoolIdentity ? 'school_id' : 'inn']:schools.value,
+                             name_version:rows[schools.selectedIndex].name_version, official_name:$('form-official').value,
                              genitive_name:$('form-genitive').value})
       });
       renderResult(response.job);
       $('manual-status').textContent = 'Формы названия сохранены. Итоговый отчёт обновлён.';
     } catch (error) { showError(error.message); }
-    finally { button.disabled = false; }
+    finally { button.disabled = Boolean(rows[schools.selectedIndex]?.awaiting_site_choice); }
+  };
+}
+function renderCardLinks(currentSites) {
+  const form = $('card-link-form');
+  form.hidden = !schoolIdentity || !currentSites.length;
+  const cards = $('card-codes'), recipients = $('recipient-codes'), sites = $('link-site');
+  cards.replaceChildren(); recipients.replaceChildren(); sites.replaceChildren();
+  recipients.append(new Option('Отдельное письмо', 'САМОСТОЯТЕЛЬНО'));
+  sites.append(new Option('Выберите площадку', ''));
+  for (const card of knownCards) {
+    const description = card.name + ' — ' + card.address + ' — ' + card.region + ' — ' + card.city;
+    cards.append(new Option(description, card.code));
+    if (card.independent) recipients.append(new Option(description, card.code));
+    if (currentSites.includes(card.code)) sites.append(new Option(description + ' [' + card.code + ']', card.code));
+  }
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const button = $('link-save'); button.disabled = true;
+    try {
+      const response = await request('/api/jobs/' + currentJob + '/card-link', {
+        method:'POST', headers:{'Content-Type':'application/json','X-CSRF-Token':config.csrf},
+        body:JSON.stringify({site_code:sites.value, recipient_code:$('link-recipient').value.trim(),
+          alias_code:$('link-alias').value.trim(), comment:$('link-reason').value.trim()})
+      });
+      form.reset(); renderResult(response.job); $('manual-status').textContent='Связь карточек сохранена, отчёт пересчитан.';
+    } catch (error) { showError(error.message); }
+    finally { button.disabled=false; }
   };
 }
 function renderResult(job) {
   schoolIdentity = job.identity === 'school';
+  knownCards = job.known_cards || [];
+  renderCardLinks(job.current_sites || []);
   renderForms(job.form_review || []);
   renderManualReview(job.review || [], job.selection_review || []);
   $('result').hidden = false; $('download').href = job.download;
@@ -358,7 +404,7 @@ function renderResult(job) {
   $('preview-caption').textContent = job.preview.length ? `Показано ${job.preview.length} из ${job.summary.schools}. Все записи — в скачиваемом Excel.` : 'Учреждения не сопоставлены. Скачайте Excel, чтобы посмотреть причины и кандидатов.';
   for (const school of job.preview) {
     const tr = document.createElement('tr');
-    for (const key of ['school_name','address','students','files']) { const td = document.createElement('td'); td.textContent = school[key] || '—'; tr.append(td); }
+    for (const key of ['school_name','genitive_name','address','students','files']) { const td = document.createElement('td'); td.textContent = school[key] || '—'; tr.append(td); }
     $('preview').append(tr);
   }
 }

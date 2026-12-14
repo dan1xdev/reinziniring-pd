@@ -25,9 +25,10 @@ from .letters import (
     LETTER_COLUMNS,
 )
 from .input import list_sheets, read_records
-from .manual_review import DEFAULT_STORE, apply_import, load_result, load_store, save_store, template_bytes
+from .manual_review import DEFAULT_STORE, apply_import, load_result, load_store, save_store, template_bytes, remember_cards
+from .name_forms import forms_store_path, load_name_forms, save_name_forms
 from .normalization import normalize
-from .school_identity import candidate_key, describe_review_reasons, INCOMPATIBLE_REASONS
+from .school_identity import candidate_key, describe_review_reasons, INCOMPATIBLE_REASONS, postal_candidate
 from .pipeline import process
 from .source_fill import fill_source_copies
 from .workflow import search, write_log
@@ -49,14 +50,15 @@ def aggregate(result):
         candidates_by_group[candidate["group_id"]].append(candidate)
 
     for resolution in result["resolution"]["groups"]:
-        selected = resolution["selected"]
+        site = resolution["selected"]
+        selected = postal_candidate(site, by_name)
         members = [
             records[i] for i in resolution["record_ids"]
         ]
 
         if selected:
             buckets[candidate_key(selected, by_name)].append(
-                (resolution, members)
+                ({**resolution, "selected": selected}, members)
             )
         else:
             options = sorted(
@@ -86,7 +88,7 @@ def aggregate(result):
             })
             if by_name:
                 reasons = [*resolution.get("review_blockers", []), *reasons]
-                if resolution.get("license_truncated") or resolution.get("registry_truncated"):
+                if resolution.get("license_truncated") or resolution.get("registry_truncated") or resolution.get("dadata_truncated"):
                     reasons.insert(0, "НЕПОЛНАЯ_ВЫДАЧА")
             reason_text = describe_review_reasons(reasons) if by_name else "\n".join(reasons)
             if not options:
@@ -114,7 +116,10 @@ def aggregate(result):
                         if r["personal_file_number"]
                     )
                 ),
-                "reason": reason_text or default_reason,
+                "reason": "\n".join(filter(None, (
+                    resolution.get("processing_message", ""),
+                    reason_text or default_reason,
+                ))),
                 "top_candidates": "\n\n".join(
                     f"{candidate_key(c, by_name)} | "
                     f"{c['candidate_name']} | "
@@ -127,16 +132,24 @@ def aggregate(result):
             })
 
         for record in members:
+            if by_name:
+                record['site_school_id'] = candidate_key(site, True) if site else ''
+                record['site_name'] = site.get('candidate_name', '') if site else ''
+                record['site_address'] = site.get('address', '') if site else ''
             record['manual_comment'] = resolution.get('manual_comment', '')
             record['manual_reviewed_at'] = resolution.get('manual_reviewed_at', '')
+            if by_name:
+                evidence = resolution.get('manual_evidence') or {}
+                record['manual_basis'] = evidence.get('basis', '')
+                record['manual_source_record_id'] = evidence.get('source_record_id', '')
             record["school_id" if by_name else "resolved_inn"] = (
                 candidate_key(selected, by_name)
                 if selected else ""
             )
             record["resolution_status"] = resolution["status"]
             record["resolution_source"] = (
-                selected["source"]
-                if selected else ""
+                site["source"]
+                if site else ""
             )
 
     schools = []
@@ -364,7 +377,7 @@ def aggregate(result):
             bool(group.get("license_used")) for group in groups
         ),
         "Запросов DaData в этом запуске":
-            result["resolution"]["actual_requests"],
+            result["resolution"].get("latest_actual_requests", result["resolution"]["actual_requests"]),
         "Успешных уникальных запросов с учётом кэша": len({
             row["query"]
             for row in result["resolution"]["requests"]
@@ -372,7 +385,7 @@ def aggregate(result):
         }),
         "Ошибка или пропуск запроса": sum(
             row["status"] != "OK"
-            for row in result["resolution"]["requests"]
+            for row in result["resolution"].get("latest_requests", result["resolution"]["requests"])
         ),
         "Строк без данных ученика": sum(
             not row.get("student_name", "")
@@ -470,8 +483,9 @@ def _manual_review_rows(result):
 def _extend_task6_summary(result, source_fill):
     summary = result.setdefault("full_summary", {})
     requests = result.get("resolution", {}).get("requests", [])
+    latest_requests = result.get("resolution", {}).get("latest_requests", requests)
     groups = result.get("resolution", {}).get("groups", [])
-    request_statuses = Counter(row.get("status", "НЕИЗВЕСТНО") for row in requests)
+    request_statuses = Counter(row.get("status", "НЕИЗВЕСТНО") for row in latest_requests)
     group_statuses = Counter(row.get("status", "НЕИЗВЕСТНО") for row in groups)
     selection_statuses = Counter(
         row.get("selection", "НЕИЗВЕСТНО") for row in result.get("records", [])
@@ -519,7 +533,9 @@ def _extend_task6_summary(result, source_fill):
 
     summary["DaData — записей запросов"] = len(requests)
     summary["DaData — успешных запросов"] = request_statuses.get("OK", 0)
-    summary["DaData — не найдено"] = request_statuses.get("НЕ_НАЙДЕНО", 0)
+    summary["DaData — не найдено"] = sum(
+        row.get("status") == "OK" and row.get("candidate_count") == 0 for row in latest_requests
+    )
     summary["DaData — ошибок и пропусков"] = sum(
         count for status, count in request_statuses.items()
         if status not in {"OK", "НЕ_НАЙДЕНО"}
@@ -537,11 +553,12 @@ def _extend_task6_summary(result, source_fill):
         summary["Ошибки создания копий"] = "\n".join(source_fill["errors"])
 
 
-def save(result, output, overrides=None):
-    form_overrides = {**result.get("form_overrides", {}), **(overrides or {})}
-    if form_overrides:
-        result["form_overrides"] = form_overrides
-    prepare_letters(result, overrides=form_overrides)
+def save(result, output, overrides=None, *, forms_store=None):
+    identity = 'school' if result.get('identity') == 'school' else 'inn'
+    approvals = load_name_forms(forms_store, identity)
+    prepare_letters(result, overrides=overrides, approvals=approvals)
+    if forms_store is not None and overrides:
+        save_name_forms(forms_store, identity, {code: result['form_overrides'][code] for code in overrides})
 
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
@@ -550,6 +567,15 @@ def save(result, output, overrides=None):
     if by_name:
         letters = {row["school_id"]: row for row in result["letters_ready"] + result["letters_review"]
                    if row["school_id"] and row.get("match_status") in {"АВТО", "ПРОВЕРЕНО"}}
+        for school in result["schools"]:
+            letter = letters.get(school["school_id"])
+            if letter:
+                school.update(school_name=letter["official_name"],
+                              genitive_name=letter["genitive_name"])
+        for student in result["students"]:
+            letter = letters.get(student["school_id"])
+            if letter:
+                student["school_name"] = letter["official_name"]
         for record in result["records"]:
             letter = letters.get(record.get("school_id"), {})
             for field in ("official_name", "genitive_name", "address", "postal_code"):
@@ -588,7 +614,7 @@ def save(result, output, overrides=None):
             ("ogrn", "ОГРН"),
             ("status", "Статус сопоставления"),
             ("row_count", "Исходных строк"),
-        ],
+        ] + ([("genitive_name", "Название в родительном падеже")] if by_name else []),
     )
 
     for col, width in {
@@ -790,7 +816,10 @@ def save(result, output, overrides=None):
         [
             ("resolved_inn", "Сопоставленный ИНН"),
             *([
-                ("school_id", "Код учреждения"),
+                ("school_id", "Код получателя"),
+                ("site_school_id", "Код площадки"),
+                ("site_name", "Название площадки"),
+                ("site_address", "Адрес площадки"),
                 ("found_official_name", "Найденное полное название в именительном падеже"),
                 ("found_genitive_name", "Найденное полное название в родительном падеже"),
                 ("found_address", "Найденный адрес"),
@@ -800,6 +829,8 @@ def save(result, output, overrides=None):
             ("resolution_source", "Источник сопоставления"),
             ('manual_comment', 'Комментарий оператора'),
             ('manual_reviewed_at', 'Дата ручного решения UTC'),
+            *([('manual_basis', 'Основание ручного решения'),
+               ('manual_source_record_id', 'Идентификатор записи источника')] if by_name else []),
             *RECORD_COLUMNS,
         ],
     )
@@ -1025,15 +1056,16 @@ def main(argv=None):
             search(result, args.registry, config, licenses_path=args.licenses,
                    cache=args.cache, client=client, on_progress=progress, manual_decisions=decisions, source=source,
                    pending_only=bool(args.result))
+        catalog = remember_cards(result, decisions)
         aggregate(result)
-        selected_codes = {candidate_key(group['selected'], result.get('identity') == 'school') for group in result['resolution']['groups']
+        selected_codes = {candidate_key(postal_candidate(group['selected'], result.get('identity') == 'school'), result.get('identity') == 'school') for group in result['resolution']['groups']
                          if group.get('selected')}
         unknown_codes = form_overrides.keys() - selected_codes
         if unknown_codes:
             parser.error('--confirm-form: код учреждения не найден: ' + ', '.join(sorted(unknown_codes)))
-        save(result, args.output, overrides=form_overrides)
-        if args.import_decisions:
-            save_store(args.decisions_store, decisions)
+        save(result, args.output, overrides=form_overrides, forms_store=forms_store_path(args.decisions_store))
+        if args.import_decisions or catalog != decisions:
+            save_store(args.decisions_store, catalog)
     except (OSError, ValueError, KeyError, zipfile.BadZipFile, ParseError, InvalidFileException) as error:
         print(f'Ошибка обработки: {error}', file=sys.stderr)
         return 1

@@ -15,12 +15,15 @@ from unittest.mock import patch
 
 from openpyxl import Workbook, load_workbook
 
-from ou_processor.full_run import main
+from ou_processor.dadata import DaDataError
+from ou_processor.full_run import aggregate, main, save
 from ou_processor.input import read_records
 from ou_processor.license_registry import update as update_licenses
+from ou_processor.manual_review import review_rows
 from ou_processor.pipeline import process
+from ou_processor.resolution import resolve_source
 from ou_processor.web import Application, UserError
-from ou_processor.workflow import search
+from ou_processor.workflow import search, write_log
 
 
 CONFIG = json.loads((Path(__file__).resolve().parents[1] / 'config.json').read_text(encoding='utf-8'))
@@ -66,6 +69,40 @@ class Licenses(Registry):
     metadata = {'snapshot_date': '20261109', 'source_kind': 'license_registry'}
     def search(self, record):
         return [candidate('2222222222', 'Реестр лицензий')], False
+
+
+def school_review_result():
+    name = 'Муниципальное бюджетное общеобразовательное учреждение «Школа № 1515»'
+    address = '119019, г. Москва, ул. Примерная, д. 1'
+    records = [dict(record_id=str(index), source_file='input.xlsx', source_sheet='Рабочий',
+                    source_row=index + 1, name=name, school_address_raw=address,
+                    region_raw='Москва', city_raw='Москва', education='Среднее общее', year=year,
+                    formula_fields=[], personal_file_number=str(index), student_name=f'Ученик {index}')
+               for index, year in enumerate(('2026', '1996'), 1)]
+    calculated = process(records, CONFIG, by_name=True)
+    calculated.update(sources=[], created_at_utc='2026-11-30T10:00:00+00:00')
+    base = candidate('1111111111', 'Реестр лицензий')
+    base.update(candidate_name=name, address=address, legal_status='Действующее')
+    resolve_source(calculated, 'registry', lambda *_: ([base], False), CONFIG)
+    confirmed = next(group for group in calculated['resolution']['groups'] if group['selected'])
+    pending = next(group for group in calculated['resolution']['groups'] if not group['selected'])
+    alternatives = [
+        {**base, 'source': 'DaData'},
+        {**base, 'source': 'DaData', 'address': '119019, г. Москва, ул. Примерная, д. 2'},
+    ]
+    resolve_source(calculated, 'dadata', lambda *_: (alternatives, False), CONFIG, pending_only=True)
+    aggregate(calculated)
+    return calculated, confirmed['group_id'], pending['group_id']
+
+
+def dadata_suggestion():
+    name = 'Муниципальное бюджетное общеобразовательное учреждение «Школа № 1515»'
+    return {'value': name, 'data': {
+        'inn': '1111111111', 'kpp': '111111111', 'ogrn': '1111111111111',
+        'name': {'full_with_opf': name}, 'state': {'status': 'ACTIVE'}, 'branch_type': 'MAIN',
+        'address': {'unrestricted_value': '119019, г. Москва, ул. Примерная, д. 3',
+                    'data': {'postal_code': '119019', 'region_with_type': 'г Москва',
+                             'city_with_type': 'г Москва'}}}}
 
 
 def wait_job(app, job_id):
@@ -431,6 +468,179 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn('Доступные листы', errors.getvalue())
         self.assertNotIn('Traceback', errors.getvalue())
+
+
+    def test_check_pending_limit_preserves_candidates_and_success_clears_error(self):
+        class LimitedClient:
+            def suggest(self, query):
+                raise DaDataError('ЛИМИТ_ЗАПРОСОВ')
+
+        class SuccessfulClient:
+            def suggest(self, query):
+                return [dadata_suggestion()]
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            calculated, confirmed_id, pending_id = school_review_result()
+            folder = root / 'runs' / ('a' * 32) / 'result'
+            folder.mkdir(parents=True)
+            save(calculated, folder)
+            before = json.loads((folder / 'result.json').read_text(encoding='utf-8'))
+            candidates_before = [c for c in before['resolution']['candidates']
+                                 if c['group_id'] == pending_id and c['source'] == 'DaData']
+            self.assertEqual(len(candidates_before), 2)
+            confirmed_before = next(g for g in before['resolution']['groups'] if g['group_id'] == confirmed_id)
+
+            app = Application(root / 'runs', root / 'registry', root / 'cache.json',
+                              client_factory=lambda token: LimitedClient())
+            job_id = 'a' * 32
+            app.jobs[job_id] = {'id': job_id, 'status': 'running'}
+            app.publish(job_id, calculated)
+            limited = app.check_pending(job_id, {'source': 'dadata', 'token': 'secret'})
+            after_limit = json.loads((folder / 'result.json').read_text(encoding='utf-8'))
+
+            preserved = [c for c in after_limit['resolution']['candidates']
+                         if c['group_id'] == pending_id and c['source'] == 'DaData']
+            self.assertEqual(preserved, candidates_before)
+            self.assertEqual(next(g for g in after_limit['resolution']['groups']
+                                  if g['group_id'] == confirmed_id), confirmed_before)
+            failed = next(g for g in after_limit['resolution']['groups'] if g['group_id'] == pending_id)
+            self.assertEqual(failed['processing_error'], 'ЛИМИТ_ЗАПРОСОВ')
+            self.assertEqual(failed['unprocessed_rows'][0]['source_file'], 'input.xlsx')
+            self.assertEqual(failed['unprocessed_rows'][0]['source_row'], 3)
+            self.assertIn('ЛИМИТ_ЗАПРОСОВ', limited['job']['review'][0]['reason'])
+            self.assertTrue(any('DaData' in warning and 'ЛИМИТ_ЗАПРОСОВ' in warning
+                                for warning in limited['job']['warnings']))
+
+            app.client_factory = lambda token: SuccessfulClient()
+            succeeded = app.check_pending(job_id, {'source': 'dadata', 'token': 'secret'})
+            after_success = json.loads((folder / 'result.json').read_text(encoding='utf-8'))
+
+        retried = next(g for g in after_success['resolution']['groups'] if g['group_id'] == pending_id)
+        self.assertNotIn('processing_error', retried)
+        self.assertEqual(next(g for g in after_success['resolution']['groups']
+                              if g['group_id'] == confirmed_id), confirmed_before)
+        self.assertFalse(any('ЛИМИТ_ЗАПРОСОВ' in warning for warning in succeeded['job']['warnings']))
+        self.assertEqual(after_success['full_summary']['Ошибка или пропуск запроса'], 0)
+        keys = [(c['group_id'], c['source'], c['school_id'], c['legal_status'])
+                for c in after_success['resolution']['candidates']]
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertTrue(any(request['status'] == 'ЛИМИТ_ЗАПРОСОВ'
+                            for request in after_success['resolution']['requests']))
+        self.assertTrue(any(request['status'] == 'OK'
+                            for request in after_success['resolution']['requests']))
+
+    def test_registry_ui_result_is_identical_with_saved_dadata_token_and_without(self):
+        def run(root, token):
+            app = Application(root / 'runs', root / 'registry', root / 'cache.json', token=token,
+                              client_factory=lambda _: self.fail('DaData не нужен в режиме реестра'))
+            with patch('ou_processor.workflow.LicenseSearch', Licenses):
+                job_id = app.start({'files': [upload()], 'sheets': ['Рабочий']})
+                job = wait_job(app, job_id)
+                self.assertEqual(job['status'], 'done', job.get('error'))
+                calculated = json.loads((root / 'runs' / job_id / 'result' / 'result.json').read_text(encoding='utf-8'))
+                log = json.loads((root / 'runs' / job_id / 'result' / 'processing_log.json').read_text(encoding='utf-8'))
+            return calculated, log
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            without_token, without_log = run(root / 'without', '')
+            with_token, with_log = run(root / 'with', 'secret')
+
+        def comparable_resolution(calculated):
+            resolution = calculated['resolution']
+            return {**resolution,
+                    'groups': [{key: value for key, value in group.items()
+                                if key not in {'group_id', 'record_ids'}}
+                               for group in resolution['groups']],
+                    'candidates': [{key: value for key, value in item.items() if key != 'group_id'}
+                                   for item in resolution['candidates']]}
+
+        self.assertEqual(comparable_resolution(with_token), comparable_resolution(without_token))
+        self.assertEqual(with_token['warnings'], without_token['warnings'])
+        self.assertEqual(with_token['resolution']['requests'], [])
+        self.assertEqual(with_token['resolution']['actual_requests'], 0)
+        self.assertEqual(with_log['dadata_actual_requests'], 0)
+        self.assertNotIn('secret', json.dumps(with_token))
+        self.assertNotIn('secret', json.dumps(with_log))
+
+    def test_explicit_missing_registry_marks_source_rows_unprocessed(self):
+        calculated = search(result(), 'unused', CONFIG, source='registry', licenses_path='missing')
+        group = calculated['resolution']['groups'][0]
+        self.assertEqual(group['status'], 'НЕ_ОБРАБОТАНО')
+        self.assertEqual(group['processing_source'], 'Реестр лицензий')
+        self.assertEqual(group['processing_error'], 'СНИМОК_НЕДОСТУПЕН')
+        self.assertEqual(group['unprocessed_rows'], [{
+            'record_id': 's:Рабочий:2', 'source_file': 'input.xlsx',
+            'source_sheet': 'Рабочий', 'source_row': 2,
+        }])
+        self.assertEqual(calculated['resolution']['actual_requests'], 0)
+        review = review_rows(calculated)[0]
+        self.assertIn('Реестр лицензий', review['reason'])
+        self.assertIn('СНИМОК_НЕДОСТУПЕН', review['reason'])
+        self.assertIn('input.xlsx', review['reason'])
+        aggregate(calculated)
+        self.assertIn('СНИМОК_НЕДОСТУПЕН', calculated['review'][0]['reason'])
+        with tempfile.TemporaryDirectory() as directory:
+            write_log(calculated, directory)
+            log = json.loads((Path(directory) / 'processing_log.json').read_text(encoding='utf-8'))
+        logged = log['groups'][0]
+        self.assertEqual(logged['processing_error'], 'СНИМОК_НЕДОСТУПЕН')
+        self.assertEqual(logged['unprocessed_rows'], group['unprocessed_rows'])
+        self.assertNotIn('Синтетический Ученик', json.dumps(log, ensure_ascii=False))
+
+    def test_explicit_broken_registry_marks_group_unprocessed(self):
+        class Broken(Registry):
+            def search(self, record):
+                raise sqlite3.DatabaseError('broken')
+
+        with patch('ou_processor.workflow.LicenseSearch', Broken):
+            calculated = search(result(), 'unused', CONFIG, source='registry',
+                                licenses_path='licenses')
+        group = calculated['resolution']['groups'][0]
+        self.assertEqual(group['status'], 'НЕ_ОБРАБОТАНО')
+        self.assertEqual(group['processing_error'], 'ОШИБКА_ЧТЕНИЯ_РЕЕСТРА')
+
+    def test_dadata_journal_distinguishes_empty_success_and_limit(self):
+        class EmptyClient:
+            def suggest(self, query):
+                return []
+
+        class LimitedClient:
+            def suggest(self, query):
+                raise DaDataError('ЛИМИТ_ЗАПРОСОВ')
+
+        with tempfile.TemporaryDirectory() as directory:
+            empty = search(result(), 'unused', CONFIG, source='dadata', licenses_path='unused',
+                           cache=Path(directory) / 'empty-cache.json', client=EmptyClient())
+            limited = search(result(), 'unused', CONFIG, source='dadata', licenses_path='unused',
+                             cache=Path(directory) / 'limited-cache.json', client=LimitedClient())
+            (Path(directory) / 'empty').mkdir()
+            (Path(directory) / 'limited').mkdir()
+            write_log(empty, Path(directory) / 'empty')
+            write_log(limited, Path(directory) / 'limited')
+            empty_log = json.loads((Path(directory) / 'empty' / 'processing_log.json').read_text(encoding='utf-8'))
+            limited_log = json.loads((Path(directory) / 'limited' / 'processing_log.json').read_text(encoding='utf-8'))
+
+        self.assertEqual(empty_log['dadata_requests'][0]['status'], 'OK')
+        self.assertEqual(empty_log['dadata_requests'][0]['candidate_count'], 0)
+        self.assertEqual(empty_log['groups'][0]['status'], 'НЕ_НАЙДЕНО')
+        self.assertNotIn('processing_error', empty_log['groups'][0])
+        self.assertEqual(limited_log['dadata_requests'][0]['status'], 'ЛИМИТ_ЗАПРОСОВ')
+        self.assertEqual(limited_log['groups'][0]['processing_error'], 'ЛИМИТ_ЗАПРОСОВ')
+        self.assertTrue(limited_log['groups'][0]['unprocessed_rows'])
+
+    def test_explicit_empty_registry_is_successful_not_found(self):
+        class Empty(Registry):
+            def search(self, record):
+                return [], False
+
+        with patch('ou_processor.workflow.LicenseSearch', Empty):
+            calculated = search(result(), 'unused', CONFIG, source='registry',
+                                licenses_path='licenses')
+        group = calculated['resolution']['groups'][0]
+        self.assertEqual(group['status'], 'НЕ_НАЙДЕНО')
+        self.assertNotIn('processing_error', group)
 
 
 if __name__ == '__main__':
