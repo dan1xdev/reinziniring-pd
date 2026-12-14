@@ -189,7 +189,13 @@ def confirmed_for(records, entries, by_name=False):
         return None
     if any(d.get(field) != first[field] or d['candidate'] != first['candidate'] for d in decisions):
         return None
-    return deepcopy(first)
+    if by_name and any((d.get('evidence') or {}).get('historical_period') for d in decisions):
+        # Историческое решение можно использовать только по однозначной записи за этот период.
+        return None
+    result = deepcopy(first)
+    if by_name and not result.get('evidence'):
+        result['evidence'] = decision_evidence(result['candidate'], result['comment'])
+    return result
 
 
 # Catalog records use a separate namespace in the existing version-1 JSON store.
@@ -223,17 +229,14 @@ def clean_candidate(candidate):
 
 
 def known_cards(result, entries):
-    cards = {}
+    cards = {c['school_id']: c for group in result.get('resolution', {}).get('groups', [])
+             if (c := group.get('selected')) and c.get('school_id')}
     for item in entries.values():
         if item.get('school_id'):
             cards[item['school_id']] = item['candidate']
     for key, item in entries.items():
         if key.startswith(CARD_PREFIX) and item.get('school_id'):
             cards[item['school_id']] = item['candidate']
-    for group in result.get('resolution', {}).get('groups', []):
-        if group.get('selected') and group['selected'].get('school_id'):
-            c = group['selected']
-            cards[c['school_id']] = c
     return cards
 
 
@@ -255,7 +258,8 @@ def _card_entry(entries, code):
 def _alias(candidate, record, comment):
     return {**{k: candidate.get(k, '') for k in ('candidate_name', 'region', 'city', 'address', 'branch_type')},
             'source': candidate.get('source', ''), 'source_record_id': candidate_details(candidate)['source_record_id'],
-            'basis': comment, 'year': str(record.get('year') or ''),
+            'source_url': candidate.get('source_url', ''), 'basis': decision_evidence(candidate, comment)['basis'],
+            'year': str(record.get('year') or ''),
             'valid_from_year': str(record.get('year') or ''), 'valid_to_year': str(record.get('year') or '')}
 
 
@@ -295,7 +299,8 @@ def historical_for(records, entries):
         return None
     result = deepcopy(entry)
     result['comment'] = alias['basis']
-    result['evidence'] = {**decision_evidence(entry['candidate'], alias['basis']),
+    result['reviewed_at'] = alias.get('reviewed_at', entry['reviewed_at'])
+    result['evidence'] = {**(alias.get('evidence') or decision_evidence(alias, alias['basis'])),
                           'historical_period': [alias['valid_from_year'], alias['valid_to_year']]}
     return result
 
@@ -305,6 +310,7 @@ class CardIndex:
         self.cards = known_cards({}, entries)
         self.exact = defaultdict(set)
         self.names = defaultdict(set)
+        self.addresses = defaultdict(set)
         self.sources = defaultdict(set)
         for code, candidate in self.cards.items():
             entry = _card_entry(entries, code)
@@ -313,6 +319,7 @@ class CardIndex:
                 if all(sig[:4]):
                     self.exact[sig].add(code)
                     self.names[sig[:3]].add(code)
+                    self.addresses[sig[1:4]].add(code)
                 identifier = candidate_details(variant)['source_record_id']
                 if identifier and sig[1] and sig[2]:
                     self.sources[(variant.get('source', ''), identifier, sig[1], sig[2])].add(code)
@@ -328,16 +335,24 @@ class CardIndex:
                 fields = ('candidate_name', 'short_name', 'address', 'postal_code', 'region', 'city', 'branch_type')
                 candidate = {**candidate, **{k: old[k] for k in fields if k in old}}
             candidate = {**candidate, 'school_id': code}
+            # В открытом результате может оставаться прежний получатель площадки.
+            candidate.pop('postal_recipient', None)
+            candidate.pop('recipient_confirmed', None)
+            candidate.pop('recipient_basis', None)
             if old.get('postal_recipient'):
                 recipient = old['postal_recipient']
                 candidate['postal_recipient'] = clean_candidate(self.cards.get(recipient['school_id'], recipient))
             if old.get('recipient_confirmed'):
                 candidate['recipient_confirmed'] = True
+                if old.get('recipient_basis'):
+                    candidate['recipient_basis'] = old['recipient_basis']
             return candidate
         identifier = candidate_details(candidate)['source_record_id']
         possible = set(exact)
         if all(sig[:3]):
             possible.update(self.names.get(sig[:3], ()))
+        if all(sig[1:4]):
+            possible.update(self.addresses.get(sig[1:4], ()))
         if identifier and sig[1] and sig[2]:
             possible.update(self.sources.get((candidate.get('source', ''), identifier, sig[1], sig[2]), ()))
         possible.discard(candidate_key(candidate, True))
@@ -375,6 +390,7 @@ def migrate_legacy(records, candidates, entries):
     candidate = clean_candidate(next(iter(options.values())))
     comment = old[0]['comment']
     evidence = decision_evidence(candidate, comment)
+    evidence['legacy_confirmation'] = decision_evidence(old[0]['candidate'], comment)
     evidence['basis'] = 'Перенос прежнего подтверждения после однозначной сверки названия и площадки. ' + evidence['basis']
     return dict(school_id=candidate_key(candidate, True), candidate=candidate, comment=comment,
                 reviewed_at=old[0]['reviewed_at'], evidence=evidence, migrated=True)
@@ -385,19 +401,17 @@ def remember_cards(result, entries):
     if result.get('identity') != 'school':
         return entries
     saved = deepcopy(entries)
+    index = CardIndex(entries)
     records = {r['record_id']: r for r in result['records']}
     now = datetime.now(timezone.utc).isoformat()
     for group in result['resolution']['groups']:
         candidate = group.get('selected')
         if not candidate:
             continue
-        candidate = clean_candidate(candidate)
+        candidate = clean_candidate(index.resolve(candidate))
         code = candidate_key(candidate, True)
-        previous = _card_entry(saved, code)
-        if previous and same_site(previous['candidate'], candidate):
-            # A new lookup may refresh source fields, but not remove a confirmed link.
-            if previous['candidate'].get('postal_recipient') and not candidate.get('postal_recipient'):
-                candidate['postal_recipient'] = deepcopy(previous['candidate']['postal_recipient'])
+        previous = saved.get(CARD_PREFIX + code) or (_card_entry(entries, code) if code in index.cards else {})
+        group['selected'] = {**candidate, 'group_id': group['group_id']}
         decision = {**previous, 'school_id': code, 'candidate': candidate,
                     'comment': group.get('manual_comment', previous.get('comment', '')),
                     'reviewed_at': group.get('manual_reviewed_at') or previous.get('reviewed_at') or now}
@@ -545,6 +559,8 @@ def _prepare_choice(result, entries, candidate, comment, recipient_code, alias_c
             candidate['postal_recipient'] = clean_candidate(old['postal_recipient'])
         if old.get('recipient_confirmed'):
             candidate['recipient_confirmed'] = True
+            if old.get('recipient_basis'):
+                candidate['recipient_basis'] = old['recipient_basis']
         candidate['school_id'] = alias_code
     if recipient_code:
         if recipient_code in {SELF_RECIPIENT, candidate['school_id']}:
@@ -559,6 +575,7 @@ def _prepare_choice(result, entries, candidate, comment, recipient_code, alias_c
                 raise ManualReviewError('Эта карточка уже является получателем других площадок. Сначала измените их связи.')
             candidate['postal_recipient'] = clean_candidate(recipient)
         candidate['recipient_confirmed'] = True
+        candidate['recipient_basis'] = comment
     if normalize(candidate.get('branch_type', '')) not in ('', 'main') and not (candidate.get('postal_recipient') or candidate.get('recipient_confirmed')):
         raise ManualReviewError('Укажите почтового получателя филиала или явно подтвердите самостоятельное письмо.')
     if candidate.get('postal_recipient') and any(c.get('postal_recipient', {}).get('school_id') in {old_code, candidate['school_id']} for c in known.values()):
@@ -590,7 +607,7 @@ def historical_candidate(result, entries, group_id, code, comment, period):
     if not match:
         raise ManualReviewError('Укажите период исторического названия: ГГГГ или ГГГГ-ГГГГ.')
     start, end = match[1], match[2] or match[1]
-    if start > end or any(y and (not y.isdigit() or not start <= y <= end) for y in years):
+    if start > end or any(not re.fullmatch(r'\d{4}', y) or not start <= y <= end for y in years):
         raise ManualReviewError('Период должен включать год окончания обучения каждой строки группы.')
     return {**clean_candidate(candidate), 'historical_period': [start, end]}
 
@@ -627,6 +644,7 @@ def apply_choices(result, entries, staged):
     records = {r['record_id']: r for r in updated['records']}
     now = datetime.now(timezone.utc).isoformat()
     by_name = result.get('identity') == 'school'
+    index = None
     for choice in staged:
         group_id, candidate, comment = choice[:3]
         recipient_code, alias_code = choice[3:] if len(choice) > 3 else (None, None)
@@ -639,6 +657,9 @@ def apply_choices(result, entries, staged):
         if historical_period:
             candidate = deepcopy(original)
         if by_name:
+            if index is None:
+                index = CardIndex(saved)
+            candidate = index.resolve(candidate)
             candidate, old_code = _prepare_choice(updated, saved, candidate, comment, recipient_code, alias_code)
         decision = {('school_id' if by_name else 'inn'): candidate_key(candidate, by_name), 'candidate': deepcopy(candidate),
                     'comment': comment, 'reviewed_at': now}
@@ -673,7 +694,8 @@ def apply_choices(result, entries, staged):
                     if historical_period:
                         variant.update(valid_from_year=historical_period[0], valid_to_year=historical_period[1],
                                        historical=True, input_address=record.get('school_address_raw', ''),
-                                       education_kind=record.get('education_kind', ''))
+                                       education_kind=record.get('education_kind', ''), reviewed_at=now,
+                                       evidence=decision_evidence(candidate, comment))
                     _append_unique(source_aliases, variant)
             decision.update(evidence=decision_evidence(candidate, comment), site_aliases=aliases, source_aliases=source_aliases)
             if historical_period:
@@ -682,6 +704,8 @@ def apply_choices(result, entries, staged):
                 decision['evidence']['recipient_code'] = candidate.get('postal_recipient', {}).get('school_id', code)
             if alias_code:
                 decision['evidence']['previous_card_code'] = alias_code
+            if recipient_code or alias_code:
+                index = None
             # Preserve evidence attached to older source decisions; update only the canonical card and link.
             for key, item in list(saved.items()):
                 if item.get('school_id') in {old_code, code}:
@@ -692,20 +716,30 @@ def apply_choices(result, entries, staged):
                 elif item.get('candidate', {}).get('postal_recipient', {}).get('school_id') in {old_code, code}:
                     item['candidate']['postal_recipient'] = deepcopy(candidate)
             saved[CARD_PREFIX + code] = deepcopy(decision)
+            decision.pop('site_aliases')
+            decision.pop('source_aliases')
             for other in groups.values():
                 selected = other.get('selected') or {}
                 if selected.get('postal_recipient', {}).get('school_id') in {old_code, code}:
                     selected['postal_recipient'] = deepcopy(candidate)
         decision['candidate'].pop('group_id', None)
         for target in targets:
+            target_decision = decision
+            if by_name and target.get('manual_decision') and (alias_code or recipient_code):
+                # Изменение адресата не заменяет основание выбора учреждения или период его названия.
+                prior = target.get('manual_evidence') or decision_evidence(
+                    target['selected'], target.get('manual_comment', ''))
+                target_decision = {**decision, 'evidence': {**prior, 'card_relation': decision['evidence']},
+                                   'comment': target.get('manual_comment', ''),
+                                   'reviewed_at': target.get('manual_reviewed_at') or now}
             for rid in target['record_ids']:
-                saved[manual_key(records[rid], by_name)] = deepcopy(decision)
+                saved[manual_key(records[rid], by_name)] = deepcopy(target_decision)
             selected = dict(deepcopy(candidate), group_id=target['group_id']) if by_name else deepcopy(candidate)
             target.update(selected=selected, status='ПРОВЕРЕНО', decision_reason='ПРОВЕРЕНО',
                           review_candidate=None, manual_decision=True,
-                          manual_comment=comment, manual_reviewed_at=now)
+                          manual_comment=target_decision['comment'], manual_reviewed_at=target_decision['reviewed_at'])
             if by_name:
-                target['manual_evidence'] = deepcopy(decision['evidence'])
+                target['manual_evidence'] = deepcopy(target_decision['evidence'])
             if selected not in updated['resolution']['candidates']:
                 updated['resolution']['candidates'].append(deepcopy(selected))
     updated['manual_import'] = {'imported': len(staged), 'reviewed_at': now}

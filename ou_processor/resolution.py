@@ -106,6 +106,8 @@ def convert(suggestion, query):
     row['short_name'] = (data.get('name') or {}).get('short_with_opf') or ''
     row['source'] = 'DaData'
     row['source_url'] = 'https://dadata.ru/api/suggest/party/'
+    if data.get('hid'):
+        row['source_record_id'] = data['hid']
     row['flags'] = []
     return row
 
