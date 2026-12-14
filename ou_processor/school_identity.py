@@ -26,7 +26,9 @@ _REVIEW_REASONS = {
     'REGION_НЕ_СОВПАЛ': 'Регионы в источниках расходятся.',
     'CITY_НЕ_ПОДТВЕРЖДЁН': 'У кандидата не подтверждён населённый пункт.',
     'REGION_НЕ_ПОДТВЕРЖДЁН': 'У кандидата не подтверждён регион.',
-    'НЕПОЛНАЯ_ВЫДАЧА': 'Реестр вернул неполный список кандидатов.',
+    'НЕПОЛНАЯ_ВЫДАЧА': 'Источник вернул неполный список кандидатов.',
+    'РАСХОЖДЕНИЕ_СТАТУСОВ': 'Источники указывают разные статусы учреждения.',
+    'АДРЕС_КОРПУСА_ТРЕБУЕТ_ПРОВЕРКИ': 'Адрес или индекс в источниках расходятся либо требуют уточнения.',
     'НЕСКОЛЬКО_ПОЧТОВЫХ_АДРЕСАТОВ': 'Найдено несколько возможных почтовых адресатов.',
     'ПОЧТОВЫЙ_АДРЕСАТ_НЕ_ПОДТВЕРЖДЁН': 'У кандидата нет одного подтверждённого адреса доставки.',
     'ВАРИАНТ_НАЗВАНИЯ_НЕ_ПОДТВЕРЖДЁН': 'Название не подтверждено полным или сокращённым названием из источника.',
@@ -42,7 +44,10 @@ def describe_review_reasons(reasons):
 
 
 def address_key(value):
-    return re.sub(r"^\d{6}\s+", "", normalize(value))
+    parts = re.split(r"(?<=\d)\s*([/–—-])\s*(?=\d)", str(value or ""))
+    separators = {"/": "/", "-": "-", "–": "-", "—": "-"}
+    key = "".join(separators[part] if part in separators else normalize(part) for part in parts)
+    return re.sub(r"^\d{6}\s+", "", key)
 
 
 def school_id(candidate):
@@ -52,7 +57,10 @@ def school_id(candidate):
     cities = address_localities(candidate.get("address", ""))
     city = next(iter(cities)) if len(cities) == 1 else locality_key(candidate.get("city", ""))
     branch = normalize(candidate.get("branch_type", ""))
-    parts = (school_name_key(name), institution_type(name), " ".join(numbers(name)),
+    school_numbers = numbers(name)
+    if not school_numbers:
+        school_numbers = tuple(n for n in numbers(name, implied=True) if "/" in n or "-" in n)
+    parts = (school_name_key(name), institution_type(name), " ".join(school_numbers),
              regions, city, address, "" if branch == "main" else branch)
     return "OU-" + hashlib.sha256("\x1f".join(parts).encode()).hexdigest()[:16]
 

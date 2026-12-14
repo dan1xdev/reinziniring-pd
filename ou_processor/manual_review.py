@@ -13,8 +13,8 @@ from openpyxl import Workbook, load_workbook
 
 from .export import add_table
 from .letters import valid_inn
-from .normalization import normalize
-from .school_identity import candidate_key, describe_review_reasons, INCOMPATIBLE_REASONS
+from .normalization import normalize, numbers
+from .school_identity import address_key, candidate_key, describe_review_reasons, INCOMPATIBLE_REASONS
 
 
 DEFAULT_STORE = Path(__file__).resolve().parents[2] / 'manual_decisions.json'
@@ -45,6 +45,14 @@ def manual_key(record, by_name=False):
     keys = ('name', 'region', 'city', 'education_kind', 'year', 'inn_raw',
             'school_address_raw', 'postal_code_raw')
     fields = [normalize(record.get(key, '')) for key in keys if not by_name or key != 'inn_raw']
+    if by_name:
+        compound_numbers = [number for number in numbers(record.get('name'), implied=True)
+                            if '/' in number or '-' in number]
+        if compound_numbers:
+            fields.append(compound_numbers)
+        address = address_key(record.get('school_address_raw'))
+        if '/' in address or '-' in address:
+            fields.append(address)
     return _hash(fields + [sorted(record.get('flags', []))] + (['school'] if by_name else []))
 
 

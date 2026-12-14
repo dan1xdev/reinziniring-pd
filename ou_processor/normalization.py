@@ -74,8 +74,8 @@ def expanded_key(value, config=None):
     return " ".join(words)
 
 
-_NUMBER_PART = r"[0-9]+[а-яёa-z]?"
-_SCHOOL_NUMBER = rf"{_NUMBER_PART}(?:\s*[/\-–—]\s*{_NUMBER_PART})*"
+_NUMBER_PART = r'[0-9]+(?:[а-яёa-z]|\s+[а-яёa-z](?=\s*(?:$|[»"/–—-])))?'
+_SCHOOL_NUMBER = rf"{_NUMBER_PART}(?:\s*[/\-–—]\s*(?:{_NUMBER_PART}|[а-яёa-z]))*"
 _NUMBER_PATTERN = re.compile(rf"(?:№|\b(?:номер|no\.?|n[°º]))\s*({_SCHOOL_NUMBER})(?!\w)")
 _BARE_SCHOOL_NUMBER = re.compile(
     rf"\b(?:школа|сош|сш|оош|лицей|гимназия|колледж|техникум)\s+({_SCHOOL_NUMBER})(?!\w)"

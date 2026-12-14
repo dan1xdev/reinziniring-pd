@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import sqlite3
 
+from .dadata import SUGGESTION_LIMIT
 from .resolution import LicenseSearch, RegistrySearch, SearchCache, queries, resolve, resolve_source
 
 
@@ -94,15 +95,20 @@ def search_source(result, config, source, *, licenses_path, cache, client, on_pr
 
     def lookup(record, group_id):
         if search_index:
-            return search_index.search(record)
+            found, truncated = search_index.search(record)
+            return found, truncated or search_index.failed
         if api is None:
-            return [], False
+            return [], True
         found = []
+        truncated = False
         for query in queries(record, config):
             if check_cancel:
                 check_cancel()
-            found.extend(api.search(query, group_id))
-        return found, False
+            batch = api.search(query, group_id)
+            found.extend(batch)
+            if len(batch) >= SUGGESTION_LIMIT or api.requests[-1]['status'] != 'OK':
+                truncated = True
+        return found, truncated
 
     try:
         resolve_source(result, source, lookup, config, on_progress=on_progress, check_cancel=check_cancel,
