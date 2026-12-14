@@ -362,7 +362,7 @@ def aggregate(result):
             bool(group.get("license_used")) for group in groups
         ),
         "Запросов DaData в этом запуске":
-            result["resolution"]["actual_requests"],
+            result["resolution"].get("latest_actual_requests", result["resolution"]["actual_requests"]),
         "Успешных уникальных запросов с учётом кэша": len({
             row["query"]
             for row in result["resolution"]["requests"]
